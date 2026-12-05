@@ -65,13 +65,13 @@ impl AssetHandleProvider {
         })
     }
 
-    pub(crate) fn reserve_handle_internal(
+    pub(crate) fn reserve_handle_with_path(
         &self,
         asset_server_managed: bool,
-        path: Option<AssetPath<'static>>,
+        path: AssetPath<'static>,
     ) -> Arc<StrongHandle> {
         let index = self.allocator.reserve();
-        self.get_handle(index, asset_server_managed, path)
+        self.get_handle(index, asset_server_managed, Some(path))
     }
 }
 
@@ -84,6 +84,16 @@ pub struct StrongHandle {
     pub(crate) asset_server_managed: bool,
     pub(crate) path: Option<AssetPath<'static>>,
     pub(crate) drop_sender: Sender<DropEvent>,
+}
+
+impl StrongHandle {
+    /// Gets the [`ErasedAssetIndex`] this handle points to.
+    pub(crate) fn get_erased_index(&self) -> ErasedAssetIndex {
+        ErasedAssetIndex {
+            index: self.index,
+            type_id: self.type_id,
+        }
+    }
 }
 
 impl Drop for StrongHandle {

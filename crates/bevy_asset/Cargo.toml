@@ -60,6 +60,7 @@ futures-lite = { version = "2.0.1", default-features = false }
 blake3 = { version = "1.8", default-features = false }
 ron = { version = "0.12", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive"] }
+slotmap = { version = "1.0.7", default-features = false }
 thiserror = { version = "2", default-features = false }
 derive_more = { version = "2", default-features = false, features = ["from"] }
 uuid = { version = "1.21.0", default-features = false, features = [

@@ -3,7 +3,7 @@
 
 use crate::{
     io::Reader,
-    meta::{loader_settings_meta_transform, MetaTransform, Settings},
+    meta::{MetaTransform, Settings},
     Asset, AssetPath, ErasedAssetIndex, ErasedAssetLoader, ErasedLoadedAsset, Handle, LoadContext,
     LoadDirectError, LoadedAsset, LoadedUntypedAsset, RequestedHandleTypeMismatchError,
     UntypedHandle,
@@ -51,11 +51,12 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
 impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
     /// Use the given `settings` function to override the asset's [`AssetLoader`] settings.
     ///
-    /// The type `S` must match the configured [`AssetLoader::Settings`] or `settings` changes will
-    /// be ignored and an error will be printed to the log.
+    /// The type `S` must match the configured [`AssetLoader::Settings`] or the asset will fail to
+    /// load.
     ///
     /// Repeatedly calling this method will "chain" the operations (matching the order of these
-    /// calls).
+    /// calls). If the type of settings differs between the previous settings and the new settings,
+    /// `settings` will be used on its own.
     ///
     /// [`AssetLoader`]: crate::AssetLoader
     /// [`AssetLoader::Settings`]: crate::AssetLoader::Settings
@@ -64,14 +65,10 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
         mut self,
         settings: impl Fn(&mut S) + Send + Sync + 'static,
     ) -> Self {
-        let new_transform = loader_settings_meta_transform(settings);
         if let Some(prev_transform) = self.meta_transform.take() {
-            self.meta_transform = Some(Box::new(move |meta| {
-                prev_transform(meta);
-                new_transform(meta);
-            }));
+            self.meta_transform = Some(prev_transform.combine(settings));
         } else {
-            self.meta_transform = Some(new_transform);
+            self.meta_transform = Some(MetaTransform::new(settings));
         }
         self
     }
