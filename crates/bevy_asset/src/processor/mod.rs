@@ -174,7 +174,6 @@ impl AssetProcessor {
             sources.clone(),
             AssetServerMode::Processed,
             AssetMetaCheck::Always,
-            false,
             UnapprovedPathMode::default(),
         );
         (Self { server, data }, sources)

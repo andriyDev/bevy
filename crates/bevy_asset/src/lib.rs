@@ -378,7 +378,6 @@ impl Plugin for AssetPlugin {
                         Arc::new(sources),
                         AssetServerMode::Unprocessed,
                         self.meta_check.clone(),
-                        watch,
                         self.unapproved_path_mode,
                     ));
                 }
@@ -395,7 +394,6 @@ impl Plugin for AssetPlugin {
                             processor.server().data.loaders.clone(),
                             AssetServerMode::Processed,
                             AssetMetaCheck::Always,
-                            watch,
                             self.unapproved_path_mode,
                         ))
                         .insert_resource(processor)
@@ -407,7 +405,6 @@ impl Plugin for AssetPlugin {
                             Arc::new(sources),
                             AssetServerMode::Processed,
                             AssetMetaCheck::Always,
-                            watch,
                             self.unapproved_path_mode,
                         ));
                     }
@@ -667,7 +664,7 @@ impl AssetApp for App {
             // desirable.
             processor
                 .server()
-                .register_handle_provider(AssetHandleProvider::new(
+                .register_asset_internal::<A>(AssetHandleProvider::new(
                     TypeId::of::<A>(),
                     Arc::new(AssetIndexAllocator::default()),
                 ));

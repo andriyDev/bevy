@@ -592,6 +592,14 @@ impl<'a> AssetPath<'a> {
 
         false
     }
+
+    /// Splits this path into its component parts.
+    ///
+    /// This allows callers to combine the pieces in different ways when necessary, avoiding
+    /// allocations and reference-count increments.
+    pub fn parts(self) -> (AssetSourceId<'a>, CowArc<'a, Path>, Option<CowArc<'a, str>>) {
+        (self.source, self.path, self.label)
+    }
 }
 
 // This is only implemented for static lifetimes to ensure `Path::clone` does not allocate
@@ -640,6 +648,17 @@ impl From<PathBuf> for AssetPath<'static> {
         Self {
             source: AssetSourceId::Default,
             path: path.into(),
+            label: None,
+        }
+    }
+}
+
+impl<'a> From<CowArc<'a, Path>> for AssetPath<'a> {
+    #[inline]
+    fn from(path: CowArc<'a, Path>) -> Self {
+        Self {
+            source: AssetSourceId::Default,
+            path,
             label: None,
         }
     }

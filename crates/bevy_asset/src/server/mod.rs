@@ -1,23 +1,17 @@
-mod info;
-mod loaders;
-
 use crate::{
     folder::LoadedFolder,
     io::{
         AssetReaderError, AssetSource, AssetSourceEvent, AssetSourceId, AssetSources,
-        AssetWriterError, ErasedAssetReader, MissingAssetSourceError, MissingAssetWriterError,
+        AssetWriterError, MissingAssetSourceError, MissingAssetWriterError,
         MissingProcessedAssetReaderError, Reader,
     },
     loader::{AssetLoader, ErasedAssetLoader, LoadContext, LoadedAsset},
-    meta::{
-        loader_settings_meta_transform, AssetActionMinimal, AssetMetaDyn, AssetMetaMinimal,
-        MetaTransform, Settings,
-    },
+    meta::{AssetActionMinimal, AssetMetaDyn, AssetMetaMinimal, MetaTransform, Settings},
     path::AssetPath,
-    Asset, AssetEvent, AssetHandleProvider, AssetId, AssetIndex, AssetLoadFailedEvent,
-    AssetMetaCheck, Assets, DeserializeMetaError, ErasedAssetIndex, ErasedLoadedAsset, Handle,
-    LoadedUntypedAsset, UnapprovedPathMode, UntypedAssetId, UntypedAssetLoadFailedEvent,
-    UntypedHandle, VisitAssetDependencies,
+    server::{file_loader::FileLoadStats, load_state_info::PartialPoll},
+    Asset, AssetHandleProvider, AssetId, AssetMetaCheck, Assets, DeserializeMetaError,
+    ErasedAssetIndex, ErasedLoadedAsset, Handle, LoadedUntypedAsset, UnapprovedPathMode,
+    UntypedAssetId, UntypedAssetLoadFailedEvent, UntypedHandle, VisitAssetDependencies,
 };
 use alloc::{borrow::ToOwned, boxed::Box, vec, vec::Vec};
 use alloc::{
@@ -25,7 +19,6 @@ use alloc::{
     string::{String, ToString},
     sync::Arc,
 };
-use atomicow::CowArc;
 use bevy_diagnostic::{DiagnosticPath, Diagnostics};
 use bevy_ecs::error::ErrorChain;
 use bevy_ecs::prelude::*;
@@ -33,7 +26,6 @@ use bevy_platform::{
     collections::HashSet,
     sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
-use bevy_tasks::IoTaskPool;
 use core::{
     any::{type_name, TypeId},
     future::Future,
@@ -47,7 +39,12 @@ use info::*;
 use loaders::*;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use tracing::{error, info};
+use tracing::info;
+
+mod file_loader;
+mod info;
+mod load_state_info;
+mod loaders;
 
 /// Loads and tracks the state of [`Asset`] values from a configured [`AssetReader`](crate::io::AssetReader).
 /// This can be used to kick off new asset loads and retrieve their current load states.
@@ -99,7 +96,6 @@ impl AssetServer {
     pub fn new(
         sources: Arc<AssetSources>,
         mode: AssetServerMode,
-        watching_for_changes: bool,
         unapproved_path_mode: UnapprovedPathMode,
     ) -> Self {
         Self::new_with_loaders(
@@ -107,7 +103,6 @@ impl AssetServer {
             Default::default(),
             mode,
             AssetMetaCheck::Always,
-            watching_for_changes,
             unapproved_path_mode,
         )
     }
@@ -118,7 +113,6 @@ impl AssetServer {
         sources: Arc<AssetSources>,
         mode: AssetServerMode,
         meta_check: AssetMetaCheck,
-        watching_for_changes: bool,
         unapproved_path_mode: UnapprovedPathMode,
     ) -> Self {
         Self::new_with_loaders(
@@ -126,7 +120,6 @@ impl AssetServer {
             Default::default(),
             mode,
             meta_check,
-            watching_for_changes,
             unapproved_path_mode,
         )
     }
@@ -136,12 +129,10 @@ impl AssetServer {
         loaders: Arc<RwLock<AssetLoaders>>,
         mode: AssetServerMode,
         meta_check: AssetMetaCheck,
-        watching_for_changes: bool,
         unapproved_path_mode: UnapprovedPathMode,
     ) -> Self {
         let (asset_event_sender, asset_event_receiver) = crossbeam_channel::unbounded();
-        let mut infos = AssetInfos::default();
-        infos.watching_for_changes = watching_for_changes;
+        let infos = AssetInfos::new(loaders.clone());
         Self {
             data: Arc::new(AssetServerData {
                 sources,
@@ -192,54 +183,18 @@ impl AssetServer {
         self.data.sources.get(source.into())
     }
 
-    /// Returns true if the [`AssetServer`] watches for changes.
-    pub fn watching_for_changes(&self) -> bool {
-        self.read_infos().watching_for_changes
-    }
-
     /// Registers a new [`AssetLoader`]. [`AssetLoader`]s must be registered before they can be used.
     pub fn register_loader<L: AssetLoader>(&self, loader: L) {
         self.write_loaders().push(loader);
     }
 
-    /// Registers a new [`Asset`] type. [`Asset`] types must be registered before assets of that type can be loaded.
-    pub fn register_asset<A: Asset>(&self, assets: &Assets<A>) {
-        self.register_handle_provider(assets.get_handle_provider());
-        fn sender<A: Asset>(world: &mut World, index: AssetIndex) {
-            world
-                .resource_mut::<Messages<AssetEvent<A>>>()
-                .write(AssetEvent::LoadedWithDependencies { id: index.into() });
-        }
-        fn failed_sender<A: Asset>(
-            world: &mut World,
-            index: AssetIndex,
-            path: AssetPath<'static>,
-            error: AssetLoadError,
-        ) {
-            world
-                .resource_mut::<Messages<AssetLoadFailedEvent<A>>>()
-                .write(AssetLoadFailedEvent {
-                    id: index.into(),
-                    path,
-                    error,
-                });
-        }
-
-        let mut infos = self.write_infos();
-
-        infos
-            .dependency_loaded_event_sender
-            .insert(TypeId::of::<A>(), sender::<A>);
-
-        infos
-            .dependency_failed_event_sender
-            .insert(TypeId::of::<A>(), failed_sender::<A>);
+    pub(crate) fn register_asset_internal<A: Asset>(&self, handle_provider: AssetHandleProvider) {
+        self.write_infos().register_asset_type::<A>(handle_provider);
     }
 
-    pub(crate) fn register_handle_provider(&self, handle_provider: AssetHandleProvider) {
-        self.write_infos()
-            .handle_providers
-            .insert(handle_provider.type_id, handle_provider);
+    /// Registers a new [`Asset`] type. [`Asset`] types must be registered before assets of that type can be loaded.
+    pub fn register_asset<A: Asset>(&self, assets: &Assets<A>) {
+        self.register_asset_internal::<A>(assets.get_handle_provider());
     }
 
     /// Returns the registered [`AssetLoader`] associated with the given extension, if it exists.
@@ -365,449 +320,11 @@ impl AssetServer {
         LoadBuilder::new(self)
     }
 
-    pub(crate) fn load_with_meta_transform<'a>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        type_id: TypeId,
-        type_name: Option<&str>,
-        meta_transform: Option<MetaTransform>,
-        override_unapproved: bool,
-    ) -> UntypedHandle {
-        let path = path.into().into_owned();
-        if let Err(err) = validate_path(&path, override_unapproved, self.data.unapproved_path_mode)
-        {
-            // Log whatever we get, and then return a default handle.
-            error!("{err}");
-            return UntypedHandle::default_for_type(type_id);
-        }
-
-        let mut infos = self.write_infos();
-        let (handle, should_load) = infos.get_or_create_path_handle_erased(
-            path.clone(),
-            type_id,
-            type_name,
-            HandleLoadingMode::Request,
-            meta_transform,
-        );
-
-        if should_load {
-            self.spawn_load_task(handle.clone(), path, infos);
-        }
-
-        handle
-    }
-
-    pub(crate) fn spawn_load_task(
-        &self,
-        handle: UntypedHandle,
-        path: AssetPath<'static>,
-        mut infos: RwLockWriteGuard<AssetInfos>,
-    ) {
-        infos.stats.started_load_tasks += 1;
-
-        bevy_tasks::cfg::multi_threaded! {
-            if {} else {
-                // drop the lock on `AssetInfos` before spawning a task that may block on it in
-                // single-threaded
-                drop(infos);
-            }
-        }
-
-        let owned_handle = handle.clone();
-        let server = self.clone();
-        let task = IoTaskPool::get().spawn(async move {
-            if let Err(err) = server
-                .load_internal(Some(owned_handle), path, false, None)
-                .await
-            {
-                error!("{err}");
-            }
-        });
-
-        let mut infos = bevy_tasks::cfg::multi_threaded! {
-            if {
-                infos
-            } else {
-                // Pick the lock back up after the task got to run.
-                self.write_infos()
-            }
-        };
-        infos
-            .pending_tasks
-            .insert((&handle).try_into().unwrap(), task);
-    }
-
-    pub(crate) fn load_unknown_type_with_meta_transform<'a>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        meta_transform: Option<MetaTransform>,
-        override_unapproved: bool,
-    ) -> Handle<LoadedUntypedAsset> {
-        let path = path.into().into_owned();
-        if let Err(err) = validate_path(&path, override_unapproved, self.data.unapproved_path_mode)
-        {
-            // Log whatever we get, and then return a default handle.
-            error!("{err}");
-            return Handle::default();
-        }
-
-        let untyped_source = AssetSourceId::Name(match path.source() {
-            AssetSourceId::Default => CowArc::Static(UNTYPED_SOURCE_SUFFIX),
-            AssetSourceId::Name(source) => {
-                CowArc::Owned(format!("{source}--{UNTYPED_SOURCE_SUFFIX}").into())
-            }
-        });
-        let mut infos = self.write_infos();
-        let (handle, should_load) = infos.get_or_create_path_handle::<LoadedUntypedAsset>(
-            path.clone().with_source(untyped_source),
-            HandleLoadingMode::Request,
-            meta_transform,
-        );
-
-        if !should_load {
-            return handle;
-        }
-        let index = (&handle).try_into().unwrap();
-
-        infos.stats.started_load_tasks += 1;
-
-        bevy_tasks::cfg::multi_threaded! {
-            if {} else {
-                // drop the lock on `AssetInfos` before spawning a task that may block on it in
-                // single-threaded
-                drop(infos);
-            }
-        }
-
-        let server = self.clone();
-        let task = IoTaskPool::get().spawn(async move {
-            let path_clone = path.clone();
-            match server
-                .load_internal(None, path, false, None)
-                .await
-                .map(|h| {
-                    h.expect("handle must be returned, since we didn't pass in an input handle")
-                }) {
-                Ok(handle) => server.send_asset_event(InternalAssetEvent::Loaded {
-                    index,
-                    loaded_asset: LoadedAsset::new_with_dependencies(LoadedUntypedAsset { handle })
-                        .into(),
-                }),
-                Err(err) => {
-                    error!("{err}");
-                    server.send_asset_event(InternalAssetEvent::Failed {
-                        index,
-                        path: path_clone,
-                        error: err,
-                    });
-                }
-            };
-        });
-
-        let mut infos = bevy_tasks::cfg::multi_threaded! {
-            if {
-                infos
-            } else {
-                // Pick the lock back up after the task got to run.
-                self.write_infos()
-            }
-        };
-        infos.pending_tasks.insert(index, task);
-
-        handle
-    }
-
-    /// Performs an async asset load.
-    ///
-    /// `input_handle` must only be [`Some`] if `should_load` was true when retrieving
-    /// `input_handle`. This is an optimization to avoid looking up `should_load` twice, but it
-    /// means you _must_ be sure a load is necessary when calling this function with [`Some`].
-    ///
-    /// Returns the handle of the asset if one was retrieved by this function. Otherwise, may return
-    /// [`None`].
-    async fn load_internal<'a>(
-        &self,
-        input_handle: Option<UntypedHandle>,
-        path: AssetPath<'a>,
-        force: bool,
-        meta_transform: Option<MetaTransform>,
-    ) -> Result<Option<UntypedHandle>, AssetLoadError> {
-        let path = path.into_owned();
-        let path_clone = path.clone();
-        let (mut meta, loader, mut reader) = self
-            .get_meta_loader_and_reader(&path_clone)
-            .await
-            .inspect_err(|e| {
-                // if there was an input handle, a "load" operation has already started, so we must produce a "failure" event, if
-                // we cannot find the meta and loader
-                if let Some(handle) = &input_handle {
-                    self.send_asset_event(InternalAssetEvent::Failed {
-                        index: handle.try_into().unwrap(),
-                        path: path.clone_owned(),
-                        error: e.clone(),
-                    });
-                }
-            })?;
-
-        // Either the caller put the meta_transform in the input_handle (so they had to pass None
-        // for the meta_transform), or they couldn't create the input_handle and had to pass in the
-        // meta_transform directly. Assert that at most one is Some. If this is wrong, we likely
-        // need to rethink the logic here.
-        assert!(input_handle.is_none() || meta_transform.is_none());
-        if let Some(input_handle) = input_handle.as_ref() {
-            let index = match input_handle.id() {
-                UntypedAssetId::Uuid { .. } => unreachable!("we never load a UUID handle"),
-                UntypedAssetId::Index { type_id, index } => ErasedAssetIndex::new(index, type_id),
-            };
-            // Lookup the meta_transform in the AssetInfos.
-            let infos = self.read_infos();
-            // Unwrap is safe because we are holding the `input_handle`, and we only pass Some for
-            // `input_handle` if we just allocated the handle or are reloading an existing asset.
-            let info = infos.get(index).unwrap();
-            if let Some(meta_transform) = info.meta_transform.as_ref() {
-                (*meta_transform)(&mut *meta);
-            }
-        }
-        if let Some(meta_transform) = meta_transform.as_ref() {
-            (*meta_transform)(&mut *meta);
-        }
-
-        let asset_id: Option<ErasedAssetIndex>; // The asset ID of the asset we are trying to load.
-        let fetched_handle; // The handle if one was looked up/created.
-        let should_load; // Whether we need to load the asset.
-        if let Some(input_handle) = input_handle {
-            // This must have been created with `get_or_create_path_handle_internal` at some point,
-            // which only produces Strong variant handles, so this is safe.
-            asset_id = Some((&input_handle).try_into().unwrap());
-            // In this case, we intentionally drop the input handle so we can cancel loading the
-            // asset if the handle gets dropped (externally) before it finishes loading.
-            fetched_handle = None;
-            // The handle was passed in, so the "should_load" check was already done.
-            should_load = true;
-        } else {
-            // TODO: multiple asset loads for the same path can happen at the same time (rather than
-            // "early out-ing" in the "normal" case). This would be resolved by a universal asset
-            // id, as we would not need to resolve the asset type to generate the ID. See this
-            // issue: https://github.com/bevyengine/bevy/issues/10549
-
-            let mut infos = self.write_infos();
-            let result = infos.get_or_create_path_handle_internal(
-                path.clone(),
-                path.label().is_none().then(|| loader.asset_type_id()),
-                HandleLoadingMode::Request,
-                meta_transform,
-            );
-            match unwrap_with_context(
-                result,
-                loader.asset_type_id(),
-                Some(loader.asset_type_name()),
-            ) {
-                // We couldn't figure out the correct handle without its type ID (which can only
-                // happen if we are loading a subasset).
-                None => {
-                    // We don't know the expected type since the subasset may have a different type
-                    // than the "root" asset (which is the type the loader will load).
-                    asset_id = None;
-                    fetched_handle = None;
-                    // If we couldn't find an appropriate handle, then the asset certainly needs to
-                    // be loaded.
-                    should_load = true;
-                }
-                Some((handle, result_should_load)) => {
-                    // `get_or_create_path_handle_internal` always returns Strong variant, so this
-                    // is safe.
-                    asset_id = Some((&handle).try_into().unwrap());
-                    fetched_handle = Some(handle);
-                    should_load = result_should_load;
-                }
-            }
-        }
-        // Verify that the expected type matches the loader's type.
-        if let Some(asset_type_id) = asset_id.map(|id| id.type_id) {
-            // If we are loading a subasset, then the subasset's type almost certainly doesn't match
-            // the loader's type - and that's ok.
-            if path.label().is_none() && asset_type_id != loader.asset_type_id() {
-                error!(
-                    "Expected {:?}, got {:?}",
-                    asset_type_id,
-                    loader.asset_type_id()
-                );
-                return Err(Box::new(RequestedHandleTypeMismatchError {
-                    path: path.into_owned(),
-                    requested: asset_type_id,
-                    actual_asset_name: loader.asset_type_name(),
-                    loader_name: loader.type_path(),
-                })
-                .into());
-            }
-        }
-        // Bail out earlier if we don't need to load the asset.
-        if !should_load && !force {
-            return Ok(fetched_handle);
-        }
-
-        // We don't actually need to use _base_handle, but we do need to keep the handle alive.
-        // Dropping it would cancel the load of the base asset, which would make the load of this
-        // subasset never complete.
-        let (base_asset_id, _base_handle, base_path) = if path.label().is_some() {
-            let mut infos = self.write_infos();
-            let base_path = path.without_label().into_owned();
-            let base_handle = infos
-                .get_or_create_path_handle_erased(
-                    base_path.clone(),
-                    loader.asset_type_id(),
-                    Some(loader.asset_type_name()),
-                    HandleLoadingMode::Force,
-                    None,
-                )
-                .0;
-            (
-                // `get_or_create_path_handle_erased` always returns Strong variant, so this is
-                // safe.
-                (&base_handle).try_into().unwrap(),
-                Some(base_handle),
-                base_path,
-            )
-        } else {
-            (asset_id.unwrap(), None, path.clone())
-        };
-
-        match self
-            .load_with_settings_loader_and_reader(
-                &base_path,
-                meta.loader_settings().expect("meta is set to Load"),
-                &*loader,
-                &mut *reader,
-                true,
-                false,
-            )
-            .await
-        {
-            Ok(loaded_asset) => {
-                let final_handle = if let Some(label) = path.label_cow() {
-                    match loaded_asset.label_to_asset_index.get(&label) {
-                        Some(labeled_asset) => {
-                            let labeled_asset = &loaded_asset.labeled_assets[*labeled_asset];
-                            // If we know the requested type then check it
-                            // matches the labeled asset.
-                            if let Some(asset_id) = asset_id
-                                && asset_id.type_id != labeled_asset.handle.type_id()
-                            {
-                                let error: AssetLoadError =
-                                    Box::new(RequestedHandleTypeMismatchError {
-                                        path: path.clone(),
-                                        requested: asset_id.type_id,
-                                        actual_asset_name: labeled_asset
-                                            .asset
-                                            .value
-                                            .asset_type_name(),
-                                        loader_name: loader.type_path(),
-                                    })
-                                    .into();
-                                self.send_asset_event(InternalAssetEvent::Failed {
-                                    index: asset_id,
-                                    error: error.clone(),
-                                    path: path.into_owned(),
-                                });
-                                return Err(error);
-                            }
-                            Some(labeled_asset.handle.clone())
-                        }
-                        None => {
-                            let mut all_labels: Vec<String> = loaded_asset
-                                .label_to_asset_index
-                                .keys()
-                                .map(|s| (**s).to_owned())
-                                .collect();
-                            all_labels.sort_unstable();
-                            let error = AssetLoadError::MissingLabel {
-                                base_path,
-                                label: label.to_string(),
-                                all_labels,
-                            };
-                            if let Some(asset_id) = asset_id {
-                                self.send_asset_event(InternalAssetEvent::Failed {
-                                    index: asset_id,
-                                    error: error.clone(),
-                                    path: path.into_owned(),
-                                });
-                            }
-                            return Err(error);
-                        }
-                    }
-                } else {
-                    fetched_handle
-                };
-
-                self.send_asset_event(InternalAssetEvent::Loaded {
-                    index: base_asset_id,
-                    loaded_asset,
-                });
-                Ok(final_handle)
-            }
-            Err(err) => {
-                if let Some(asset_id) = asset_id {
-                    self.send_asset_event(InternalAssetEvent::Failed {
-                        index: asset_id,
-                        error: err.clone(),
-                        path: path.into_owned(),
-                    });
-                }
-                Err(err)
-            }
-        }
-    }
-
     /// Kicks off a reload of the asset stored at the given path. This will only reload the asset if it currently loaded.
     pub fn reload<'a>(&self, path: impl Into<AssetPath<'a>>) {
-        self.reload_internal(path, false);
-    }
-
-    fn reload_internal<'a>(&self, path: impl Into<AssetPath<'a>>, log: bool) {
-        let server = self.clone();
-        let path = path.into().into_owned();
-        IoTaskPool::get()
-            .spawn(async move {
-                let mut reloaded = false;
-
-                // First, try to reload the asset for any handles to that path. This will try both
-                // root assets and subassets.
-                let requests = server
-                    .read_infos()
-                    .get_path_handles(&path)
-                    .map(|handle| server.load_internal(Some(handle), path.clone(), true, None))
-                    .collect::<Vec<_>>();
-
-                for result in requests {
-                    // Count each reload as a started load.
-                    server.write_infos().stats.started_load_tasks += 1;
-                    match result.await {
-                        Ok(_) => reloaded = true,
-                        Err(err) => error!("{}", err),
-                    }
-                }
-
-                // If the above section failed, and there are still living subassets (aka we should
-                // reload), then just try doing an untyped load. This helps catch cases where the
-                // root asset has been dropped, but all its subassets are still being used (in which
-                // case the above section would have tried to find the loader with the root asset's
-                // type and loaded it). Hopefully the untyped load will find the right loader and
-                // reload all the subassets (though this is not guaranteed).
-                // TODO: Make sure we use the same loader as the original load (e.g., by storing a
-                // map from asset index to loader).
-                if !reloaded && server.read_infos().should_reload(&path) {
-                    server.write_infos().stats.started_load_tasks += 1;
-                    match server.load_internal(None, path.clone(), true, None).await {
-                        Ok(_) => reloaded = true,
-                        Err(err) => error!("{}", err),
-                    }
-                }
-
-                if log && reloaded {
-                    info!("Reloaded {}", path);
-                }
-            })
-            .detach();
+        let (source, path, _) = path.into().parts();
+        let file_path = (source.into_owned(), path.into_owned());
+        self.write_infos().reload(&file_path);
     }
 
     /// Queues a new asset to be tracked by the [`AssetServer`] and returns a [`Handle`] to it. This can be used to track
@@ -816,44 +333,9 @@ impl AssetServer {
     /// After the asset has been fully loaded by the [`AssetServer`], it will show up in the relevant [`Assets`] storage.
     #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
     pub fn add<A: Asset>(&self, asset: A) -> Handle<A> {
-        self.load_asset(LoadedAsset::new_with_dependencies(asset))
-    }
-
-    pub(crate) fn load_asset<A: Asset>(&self, asset: impl Into<LoadedAsset<A>>) -> Handle<A> {
-        let loaded_asset: LoadedAsset<A> = asset.into();
-        let erased_loaded_asset: ErasedLoadedAsset = loaded_asset.into();
-        self.add_asset_erased_with_path(None, erased_loaded_asset)
-            .typed_debug_checked()
-    }
-
-    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
-    pub(crate) fn add_asset_erased_with_path(
-        &self,
-        path: Option<AssetPath<'static>>,
-        asset: impl Into<ErasedLoadedAsset>,
-    ) -> UntypedHandle {
-        let loaded_asset = asset.into();
-        let handle = if let Some(path) = path {
-            let (handle, _) = self.write_infos().get_or_create_path_handle_erased(
-                path,
-                loaded_asset.asset_type_id(),
-                Some(loaded_asset.asset_type_name()),
-                HandleLoadingMode::NotLoading,
-                None,
-            );
-            handle
-        } else {
-            self.write_infos().create_loading_handle_untyped(
-                loaded_asset.asset_type_id(),
-                loaded_asset.asset_type_name(),
-            )
-        };
-        self.send_asset_event(InternalAssetEvent::Loaded {
-            // `get_or_create_path_handle_erased` always returns Strong variant, so this is safe.
-            index: (&handle).try_into().unwrap(),
-            loaded_asset,
-        });
-        handle
+        self.write_infos()
+            .create_add_asset_handle::<_, !>(async move { Ok(asset) })
+            .expect("asset type is registered")
     }
 
     /// Queues a new asset to be tracked by the [`AssetServer`] and returns a [`Handle`] to it. This can be used to track
@@ -865,60 +347,9 @@ impl AssetServer {
         &self,
         future: impl Future<Output = Result<A, E>> + Send + 'static,
     ) -> Handle<A> {
-        let mut infos = self.write_infos();
-        let handle = infos.create_loading_handle_untyped(TypeId::of::<A>(), type_name::<A>());
-
-        bevy_tasks::cfg::multi_threaded! {
-            if {} else {
-                // drop the lock on `AssetInfos` before spawning a task that may block on it in
-                // single-threaded
-                drop(infos);
-            }
-        }
-
-        // `create_loading_handle_untyped` always returns a Strong variant, so this is safe.
-        let index = (&handle).try_into().unwrap();
-
-        let event_sender = self.data.asset_event_sender.clone();
-
-        let task = IoTaskPool::get().spawn(async move {
-            match future.await {
-                Ok(asset) => {
-                    let loaded_asset = LoadedAsset::new_with_dependencies(asset).into();
-                    event_sender
-                        .send(InternalAssetEvent::Loaded {
-                            index,
-                            loaded_asset,
-                        })
-                        .unwrap();
-                }
-                Err(error) => {
-                    let error = AddAsyncError {
-                        error: Arc::new(error),
-                    };
-                    error!("{error}");
-                    event_sender
-                        .send(InternalAssetEvent::Failed {
-                            index,
-                            path: Default::default(),
-                            error: AssetLoadError::AddAsyncError(error),
-                        })
-                        .unwrap();
-                }
-            }
-        });
-
-        let mut infos = bevy_tasks::cfg::multi_threaded! {
-            if {
-                infos
-            } else {
-                // Pick the lock back up after the task got to run.
-                self.write_infos()
-            }
-        };
-        infos.pending_tasks.insert(index, task);
-
-        handle.typed_debug_checked()
+        self.write_infos()
+            .create_add_asset_handle(future)
+            .expect("asset type is registered")
     }
 
     /// Loads all assets from the specified folder recursively. The [`LoadedFolder`] asset (when it loads) will
@@ -932,103 +363,9 @@ impl AssetServer {
     #[must_use = "not using the returned strong handle may result in the unexpected release of the assets"]
     pub fn load_folder<'a>(&self, path: impl Into<AssetPath<'a>>) -> Handle<LoadedFolder> {
         let path = path.into().into_owned();
-        let (handle, should_load) = self.write_infos().get_or_create_path_handle(
-            path.clone(),
-            HandleLoadingMode::Request,
-            None,
-        );
-        if !should_load {
-            return handle;
-        }
-        // `get_or_create_path_handle` always returns a Strong variant, so this is safe.
-        let index = (&handle).try_into().unwrap();
-        self.write_infos().stats.started_load_tasks += 1;
-        self.load_folder_internal(index, path);
-
-        handle
-    }
-
-    pub(crate) fn load_folder_internal(&self, index: ErasedAssetIndex, path: AssetPath) {
-        async fn load_folder<'a>(
-            source: AssetSourceId<'static>,
-            path: &'a Path,
-            reader: &'a dyn ErasedAssetReader,
-            server: &'a AssetServer,
-            handles: &'a mut Vec<UntypedHandle>,
-        ) -> Result<(), AssetLoadError> {
-            let is_dir = reader.is_directory(path).await?;
-            if is_dir {
-                let mut path_stream = reader.read_directory(path.as_ref()).await?;
-                while let Some(child_path) = path_stream.next().await {
-                    if reader.is_directory(&child_path).await? {
-                        Box::pin(load_folder(
-                            source.clone(),
-                            &child_path,
-                            reader,
-                            server,
-                            handles,
-                        ))
-                        .await?;
-                    } else {
-                        let path = child_path.to_str().expect("Path should be a valid string.");
-                        let asset_path = AssetPath::parse(path).with_source(source.clone());
-                        match server.load_builder().load_untyped_async(asset_path).await {
-                            Ok(handle) => handles.push(handle),
-                            // skip assets that cannot be loaded
-                            Err(
-                                AssetLoadError::MissingAssetLoaderForTypeName(_)
-                                | AssetLoadError::MissingAssetLoaderForExtension(_),
-                            ) => {}
-                            Err(err) => return Err(err),
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        let path = path.into_owned();
-        let server = self.clone();
-        IoTaskPool::get()
-            .spawn(async move {
-                let Ok(source) = server.get_source(path.source()) else {
-                    error!(
-                        "Failed to load {path}. AssetSource {} does not exist",
-                        path.source()
-                    );
-                    return;
-                };
-
-                let asset_reader = match server.data.mode {
-                    AssetServerMode::Unprocessed => source.reader(),
-                    AssetServerMode::Processed => match source.processed_reader() {
-                        Ok(reader) => reader,
-                        Err(_) => {
-                            error!(
-                                "Failed to load {path}. AssetSource {} does not have a processed AssetReader",
-                                path.source()
-                            );
-                            return;
-                        }
-                    },
-                };
-
-                let mut handles = Vec::new();
-                match load_folder(source.id(), path.path(), asset_reader, &server, &mut handles).await {
-                    Ok(_) => server.send_asset_event(InternalAssetEvent::Loaded {
-                        index,
-                        loaded_asset: LoadedAsset::new_with_dependencies(
-                            LoadedFolder { handles },
-                        )
-                        .into(),
-                    }),
-                    Err(err) => {
-                        error!("Failed to load folder. {err}");
-                        server.send_asset_event(InternalAssetEvent::Failed { index, error: err, path });
-                    },
-                }
-            })
-            .detach();
+        self.write_infos()
+            .get_load_folder_handle(&path)
+            .expect("asset type is registered")
     }
 
     fn send_asset_event(&self, event: InternalAssetEvent) {
@@ -1044,13 +381,15 @@ impl AssetServer {
             // Always say we don't have Uuid assets.
             return None;
         };
-        self.read_infos().get(index).map(|i| {
-            (
-                i.load_state.clone(),
-                i.dep_load_state.clone(),
-                i.rec_dep_load_state.clone(),
-            )
-        })
+        self.read_infos().get_load_states(index).map(
+            |(load_state, dep_load_state, rec_dep_load_state)| {
+                (
+                    load_state.clone(),
+                    dep_load_state.clone(),
+                    rec_dep_load_state.clone(),
+                )
+            },
+        )
     }
 
     /// Retrieves the main [`LoadState`] of a given asset `id`.
@@ -1063,7 +402,9 @@ impl AssetServer {
             // Always say we don't have Uuid assets.
             return None;
         };
-        self.read_infos().get(index).map(|i| i.load_state.clone())
+        self.read_infos()
+            .get_load_states(index)
+            .map(|(load_state, _, _)| load_state.clone())
     }
 
     /// Retrieves the [`DependencyLoadState`] of a given asset `id`'s dependencies.
@@ -1080,8 +421,8 @@ impl AssetServer {
             return None;
         };
         self.read_infos()
-            .get(index)
-            .map(|i| i.dep_load_state.clone())
+            .get_load_states(index)
+            .map(|(_, dep_load_state, _)| dep_load_state.clone())
     }
 
     /// Retrieves the main [`RecursiveDependencyLoadState`] of a given asset `id`'s recursive dependencies.
@@ -1098,8 +439,8 @@ impl AssetServer {
             return None;
         };
         self.read_infos()
-            .get(index)
-            .map(|i| i.rec_dep_load_state.clone())
+            .get_load_states(index)
+            .map(|(_, _, rec_dep_load_state)| rec_dep_load_state.clone())
     }
 
     /// Retrieves the main [`LoadState`] of a given asset `id`.
@@ -1169,13 +510,13 @@ impl AssetServer {
                 UntypedAssetId::Uuid { .. } => return,
                 UntypedAssetId::Index { type_id, index } => ErasedAssetIndex::new(index, type_id),
             };
-            let Some(info) = infos.get(index) else {
+            let Some((_, _, rec_dep_load_state)) = infos.get_load_states(index) else {
                 // If the asset ID is no longer valid, we consider that as not loaded.
                 loaded = false;
                 return;
             };
 
-            if !info.rec_dep_load_state.is_loaded() {
+            if !rec_dep_load_state.is_loaded() {
                 loaded = false;
             }
         });
@@ -1194,13 +535,13 @@ impl AssetServer {
                 UntypedAssetId::Uuid { .. } => return,
                 UntypedAssetId::Index { type_id, index } => ErasedAssetIndex::new(index, type_id),
             };
-            let Some(info) = infos.get(index) else {
+            let Some((_, dep_load_state, _)) = infos.get_load_states(index) else {
                 // If the asset ID is no longer valid, we consider that as not loaded.
                 loaded = false;
                 return;
             };
 
-            if !info.dep_load_state.is_loaded() {
+            if !dep_load_state.is_loaded() {
                 loaded = false;
             }
         });
@@ -1233,7 +574,7 @@ impl AssetServer {
             // Always say we don't have Uuid assets.
             return None;
         };
-        self.read_infos().get_index_handle(index)
+        self.write_infos().get_index_handle(index)
     }
 
     /// Returns `true` if the given `id` corresponds to an asset that is managed by this [`AssetServer`].
@@ -1243,7 +584,7 @@ impl AssetServer {
             // Always say we don't have Uuid assets.
             return false;
         };
-        self.read_infos().contains_key(index)
+        self.read_infos().contains_index(index)
     }
 
     /// Returns an active untyped asset id for the given path, if the asset at the given path has already started loading,
@@ -1278,7 +619,7 @@ impl AssetServer {
     /// [`get_handles_untyped`][Self::get_handles_untyped] for all handles.
     pub fn get_handle_untyped<'a>(&self, path: impl Into<AssetPath<'a>>) -> Option<UntypedHandle> {
         let path = path.into();
-        self.read_infos().get_path_handles(&path).next()
+        self.write_infos().get_path_handles(&path).next()
     }
 
     /// Returns all active untyped handles for the given path, if the assets at the given path have already started loading,
@@ -1286,7 +627,7 @@ impl AssetServer {
     /// Multiple handles will be returned in the event that a single path is used by multiple [`AssetLoader`]'s.
     pub fn get_handles_untyped<'a>(&self, path: impl Into<AssetPath<'a>>) -> Vec<UntypedHandle> {
         let path = path.into();
-        self.read_infos().get_path_handles(&path).collect()
+        self.write_infos().get_path_handles(&path).collect()
     }
 
     /// Returns an active untyped handle for the given path and [`TypeId`], if the asset at the given path has already started loading,
@@ -1297,19 +638,19 @@ impl AssetServer {
         type_id: TypeId,
     ) -> Option<UntypedHandle> {
         let path = path.into();
-        self.read_infos()
+        self.write_infos()
             .get_path_and_type_id_handle(&path, type_id)
     }
 
     /// Returns the path for the given `id`, if it has one.
-    pub fn get_path(&self, id: impl Into<UntypedAssetId>) -> Option<AssetPath<'_>> {
+    pub fn get_path(&self, id: impl Into<UntypedAssetId>) -> Option<AssetPath<'static>> {
         let Ok(index) = id.into().try_into() else {
             // Always say we don't have Uuid assets.
             return None;
         };
         let infos = self.read_infos();
-        let info = infos.get(index)?;
-        Some(info.path.as_ref()?.clone())
+        let path = infos.get_path(index)?;
+        Some(path.clone())
     }
 
     /// Returns the [`AssetServerMode`] this server is currently in.
@@ -1347,138 +688,6 @@ impl AssetServer {
             LoadedAsset::from(asset),
         )
         .typed()
-    }
-
-    /// Retrieve a handle for the given path. This will create a handle (and [`AssetInfo`]) if it does not exist
-    pub(crate) fn get_or_create_path_handle<'a, A: Asset>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        meta_transform: Option<MetaTransform>,
-    ) -> Handle<A> {
-        self.get_or_create_path_handle_erased(
-            path.into().into_owned(),
-            TypeId::of::<A>(),
-            Some(type_name::<A>()),
-            meta_transform,
-        )
-        .typed_unchecked()
-    }
-
-    /// Retrieve a handle for the given path, where the asset type ID and name
-    /// are not known statically.
-    ///
-    /// This will create a handle (and [`AssetInfo`]) if it does not exist.
-    pub(crate) fn get_or_create_path_handle_erased<'a>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        type_id: TypeId,
-        type_name: Option<&str>,
-        meta_transform: Option<MetaTransform>,
-    ) -> UntypedHandle {
-        self.write_infos()
-            .get_or_create_path_handle_erased(
-                path.into().into_owned(),
-                type_id,
-                type_name,
-                HandleLoadingMode::NotLoading,
-                meta_transform,
-            )
-            .0
-    }
-
-    pub(crate) async fn get_meta_loader_and_reader<'a>(
-        &'a self,
-        asset_path: &'a AssetPath<'_>,
-    ) -> Result<
-        (
-            Box<dyn AssetMetaDyn>,
-            Arc<dyn ErasedAssetLoader>,
-            Box<dyn Reader + 'a>,
-        ),
-        AssetLoadError,
-    > {
-        let source = self.get_source(asset_path.source())?;
-        let asset_reader = match self.data.mode {
-            AssetServerMode::Unprocessed => source.reader(),
-            AssetServerMode::Processed => source.processed_reader()?,
-        };
-        let read_meta = match &self.data.meta_check {
-            AssetMetaCheck::Always => true,
-            AssetMetaCheck::Paths(paths) => paths.contains(asset_path),
-            AssetMetaCheck::Never => false,
-        };
-
-        // Scope the meta reader up here. This allows the reader to be "transactional": for sources
-        // that want to lock the asset before reading it (e.g., with a RwLock), this allows the meta
-        // reader to take the RwLock, and since it overlaps with the asset reader, the asset reader
-        // can "take over" the RwLock before the meta reader gets dropped.
-        let mut meta_reader;
-
-        let (meta, loader) = if read_meta {
-            match asset_reader.read_meta(asset_path.path_cow()).await {
-                Ok(new_meta_reader) => {
-                    meta_reader = new_meta_reader;
-                    let mut meta_bytes = vec![];
-                    meta_reader
-                        .read_to_end(&mut meta_bytes)
-                        .await
-                        .map_err(|err| AssetLoadError::AssetReaderError(err.into()))?;
-                    // TODO: this isn't fully minimal yet. we only need the loader
-                    let minimal: AssetMetaMinimal =
-                        ron::de::from_bytes(&meta_bytes).map_err(|e| {
-                            AssetLoadError::DeserializeMeta {
-                                path: asset_path.clone_owned(),
-                                error: DeserializeMetaError::DeserializeMinimal(e).into(),
-                            }
-                        })?;
-                    let loader_name = match minimal.asset {
-                        AssetActionMinimal::Load { loader } => loader,
-                        AssetActionMinimal::Process { .. } => {
-                            return Err(AssetLoadError::CannotLoadProcessedAsset {
-                                path: asset_path.clone_owned(),
-                            })
-                        }
-                        AssetActionMinimal::Ignore => {
-                            return Err(AssetLoadError::CannotLoadIgnoredAsset {
-                                path: asset_path.clone_owned(),
-                            })
-                        }
-                    };
-                    let loader = self.get_asset_loader_with_type_name(&loader_name).await?;
-                    let meta = loader.deserialize_meta(&meta_bytes).map_err(|e| {
-                        AssetLoadError::DeserializeMeta {
-                            path: asset_path.clone_owned(),
-                            error: e.into(),
-                        }
-                    })?;
-
-                    (meta, loader)
-                }
-                Err(AssetReaderError::NotFound(_)) => {
-                    // TODO: Handle error transformation
-                    let loader = { self.read_loaders().find(asset_path) };
-
-                    let error = || AssetLoadError::MissingAssetLoader(asset_path.to_string());
-
-                    let loader = loader.ok_or_else(error)?.get().await.map_err(|_| error())?;
-
-                    let meta = loader.default_meta();
-                    (meta, loader)
-                }
-                Err(err) => return Err(err.into()),
-            }
-        } else {
-            let loader = { self.read_loaders().find(asset_path) };
-
-            let error = || AssetLoadError::MissingAssetLoader(asset_path.to_string());
-
-            let loader = loader.ok_or_else(error)?.get().await.map_err(|_| error())?;
-
-            let meta = loader.default_meta();
-            (meta, loader)
-        };
-        let reader = asset_reader.read(asset_path.path_cow()).await?;
-        Ok((meta, loader, reader))
     }
 
     pub(crate) async fn load_with_settings_loader_and_reader(
@@ -1579,74 +788,14 @@ impl AssetServer {
             // Always say we aren't loading Uuid assets.
             return Err(WaitForAssetError::NotLoaded);
         };
-        core::future::poll_fn(move |cx| self.wait_for_asset_id_poll_fn(cx, index)).await
-    }
-
-    /// Used by [`wait_for_asset_id`](AssetServer::wait_for_asset_id) in [`poll_fn`](core::future::poll_fn).
-    fn wait_for_asset_id_poll_fn(
-        &self,
-        cx: &mut core::task::Context<'_>,
-        index: ErasedAssetIndex,
-    ) -> Poll<Result<(), WaitForAssetError>> {
-        let infos = self.read_infos();
-
-        let Some(info) = infos.get(index) else {
-            return Poll::Ready(Err(WaitForAssetError::NotLoaded));
-        };
-
-        match (&info.load_state, &info.rec_dep_load_state) {
-            (LoadState::Loaded, RecursiveDependencyLoadState::Loaded) => Poll::Ready(Ok(())),
-            // Return an error immediately if the asset is not in the process of loading
-            (LoadState::NotLoaded, _) => Poll::Ready(Err(WaitForAssetError::NotLoaded)),
-            // If the asset is loading, leave our waker behind
-            (LoadState::Loading, _)
-            | (_, RecursiveDependencyLoadState::Loading)
-            | (LoadState::Loaded, RecursiveDependencyLoadState::NotLoaded) => {
-                // Check if our waker is already there
-                let has_waker = info
-                    .waiting_tasks
-                    .iter()
-                    .any(|waker| waker.will_wake(cx.waker()));
-
-                if has_waker {
-                    return Poll::Pending;
-                }
-
-                let mut infos = {
-                    // Must drop read-only guard to acquire write guard
-                    drop(infos);
-                    self.write_infos()
-                };
-
-                let Some(info) = infos.get_mut(index) else {
-                    return Poll::Ready(Err(WaitForAssetError::NotLoaded));
-                };
-
-                // If the load state changed while reacquiring the lock, immediately
-                // reawaken the task
-                let is_loading = matches!(
-                    (&info.load_state, &info.rec_dep_load_state),
-                    (LoadState::Loading, _)
-                        | (_, RecursiveDependencyLoadState::Loading)
-                        | (LoadState::Loaded, RecursiveDependencyLoadState::NotLoaded)
-                );
-
-                if !is_loading {
-                    cx.waker().wake_by_ref();
-                } else {
-                    // Leave our waker behind
-                    info.waiting_tasks.push(cx.waker().clone());
-                }
-
-                Poll::Pending
+        core::future::poll_fn(move |cx| {
+            match self.read_infos().poll_for_loaded(cx.waker(), index) {
+                PartialPoll::Ready(value) => return Poll::Ready(value),
+                PartialPoll::AlreadyPending => return Poll::Pending,
+                PartialPoll::PendingNeedsWaker => self.write_infos().store_waker(cx.waker(), index),
             }
-            (LoadState::Failed(error), _) => {
-                Poll::Ready(Err(WaitForAssetError::Failed(error.clone())))
-            }
-            (_, RecursiveDependencyLoadState::Failed(error)) => {
-                Poll::Ready(Err(WaitForAssetError::DependencyFailed(error.clone())))
-            }
-        }
+        })
+        .await
     }
 
     /// Writes the default loader meta file for the provided `path`.
@@ -1738,14 +887,10 @@ impl<'a> LoadBuilder<'a> {
         mut self,
         settings: impl Fn(&mut S) + Send + Sync + 'static,
     ) -> Self {
-        let new_transform = loader_settings_meta_transform(settings);
         if let Some(prev_transform) = self.meta_transform.take() {
-            self.meta_transform = Some(Box::new(move |meta| {
-                prev_transform(meta);
-                new_transform(meta);
-            }));
+            self.meta_transform = Some(prev_transform.combine(settings));
         } else {
-            self.meta_transform = Some(new_transform);
+            self.meta_transform = Some(MetaTransform::new(settings));
         }
         self
     }
@@ -1813,11 +958,11 @@ impl<'a> LoadBuilder<'a> {
         self,
         asset_path: impl Into<AssetPath<'b>>,
     ) -> Handle<LoadedUntypedAsset> {
-        self.asset_server.load_unknown_type_with_meta_transform(
-            asset_path,
-            self.meta_transform,
-            self.override_unapproved,
-        )
+        let asset_path = asset_path.into().into_owned();
+        self.asset_server
+            .write_infos()
+            .get_untyped_load_handle(&asset_path, HandleLoadingMode::Request, self.meta_transform)
+            .expect("asset type should have been registered")
     }
 
     // We intentionally don't provide a `load_async` or `load_erased_async`, since these don't
@@ -1833,19 +978,7 @@ impl<'a> LoadBuilder<'a> {
         self,
         asset_path: impl Into<AssetPath<'b>>,
     ) -> Result<UntypedHandle, AssetLoadError> {
-        let path: AssetPath = asset_path.into();
-        validate_path(
-            &path,
-            self.override_unapproved,
-            self.asset_server.data.unapproved_path_mode,
-        )?;
-
-        self.asset_server.write_infos().stats.started_load_tasks += 1;
-
-        self.asset_server
-            .load_internal(None, path, false, self.meta_transform)
-            .await
-            .map(|h| h.expect("handle must be returned, since we didn't pass in an input handle"))
+        todo!()
     }
 
     /// Begins a (deferred) load for an asset with the given `type_id` and `type_name`.
@@ -1856,188 +989,21 @@ impl<'a> LoadBuilder<'a> {
         type_name: Option<&str>,
         asset_path: AssetPath<'_>,
     ) -> UntypedHandle {
-        self.asset_server.load_with_meta_transform(
-            asset_path,
-            type_id,
-            type_name,
-            self.meta_transform,
-            self.override_unapproved,
-        )
+        self.asset_server
+            .write_infos()
+            .get_typed_load_handle(
+                &asset_path.into_owned(),
+                type_id,
+                HandleLoadingMode::Request,
+                self.meta_transform,
+            )
+            .expect("asset type should have been registered")
     }
 }
 
 /// A system that manages internal [`AssetServer`] events, such as finalizing asset loads.
 pub fn handle_internal_asset_events(world: &mut World) {
-    world.resource_scope(|world, server: Mut<AssetServer>| {
-        let mut infos = server.write_infos();
-        let var_name = vec![];
-        let mut untyped_failures = var_name;
-        for event in server.data.asset_event_receiver.try_iter() {
-            match event {
-                InternalAssetEvent::Loaded {
-                    index,
-                    loaded_asset,
-                } => {
-                    infos.process_asset_load(
-                        index,
-                        loaded_asset,
-                        world,
-                        &server.data.asset_event_sender,
-                    );
-                }
-                InternalAssetEvent::LoadedWithDependencies { index } => {
-                    let sender = infos
-                        .dependency_loaded_event_sender
-                        .get(&index.type_id)
-                        .expect("Asset event sender should exist");
-                    sender(world, index.index);
-                    if let Some(info) = infos.get_mut(index) {
-                        for waker in info.waiting_tasks.drain(..) {
-                            waker.wake();
-                        }
-                    }
-                }
-                InternalAssetEvent::Failed { index, path, error } => {
-                    infos.process_asset_fail(index, error.clone());
-
-                    // Send untyped failure event
-                    untyped_failures.push(UntypedAssetLoadFailedEvent {
-                        id: index.into(),
-                        path: path.clone(),
-                        error: error.clone(),
-                    });
-
-                    // Send typed failure event
-                    let sender = infos
-                        .dependency_failed_event_sender
-                        .get(&index.type_id)
-                        .expect("Asset failed event sender should exist");
-                    sender(world, index.index, path, error);
-                }
-            }
-        }
-
-        if !untyped_failures.is_empty() {
-            world.write_message_batch(untyped_failures);
-        }
-
-        // The following code all deals with hot-reloading, which we can skip if the server isn't
-        // watching for changes.
-        if !infos.watching_for_changes {
-            return;
-        }
-
-        fn queue_ancestors(
-            asset_path: &AssetPath,
-            infos: &AssetInfos,
-            paths_to_reload: &mut HashSet<AssetPath<'static>>,
-        ) {
-            if let Some(dependents) = infos.loader_dependents.get(asset_path) {
-                for dependent in dependents {
-                    paths_to_reload.insert(dependent.to_owned());
-                    queue_ancestors(dependent, infos, paths_to_reload);
-                }
-            }
-        }
-
-        let mut folders_to_reload = Vec::default();
-        let mut reload_parent_folders =
-            |path: &PathBuf, source: &AssetSourceId<'static>, infos: &mut AssetInfos| {
-                let mut new_loads = 0;
-                for parent in path.ancestors().skip(1) {
-                    let parent_asset_path =
-                        AssetPath::from(parent.to_path_buf()).with_source(source.clone());
-                    for folder_handle in infos.get_path_handles(&parent_asset_path) {
-                        info!(
-                            "Reloading folder {parent_asset_path} because the content has changed"
-                        );
-                        new_loads += 1;
-                        folders_to_reload.push((folder_handle, parent_asset_path.clone()));
-                    }
-                }
-                infos.stats.started_load_tasks += new_loads;
-            };
-
-        let mut paths_to_reload = <HashSet<_>>::default();
-        let mut reload_path =
-            |path: PathBuf, source: &AssetSourceId<'static>, infos: &AssetInfos| {
-                let path = AssetPath::from(path).with_source(source);
-                queue_ancestors(&path, infos, &mut paths_to_reload);
-                paths_to_reload.insert(path);
-            };
-
-        let mut handle_event = |source: AssetSourceId<'static>, event: AssetSourceEvent| {
-            match event {
-                AssetSourceEvent::AddedAsset(path) => {
-                    reload_parent_folders(&path, &source, &mut infos);
-                    reload_path(path, &source, &infos);
-                }
-                // TODO: if the asset was processed and the processed file was changed, the first modified event
-                // should be skipped?
-                AssetSourceEvent::ModifiedAsset(path) | AssetSourceEvent::ModifiedMeta(path) => {
-                    reload_path(path, &source, &infos);
-                }
-                AssetSourceEvent::RenamedFolder { old, new } => {
-                    reload_parent_folders(&old, &source, &mut infos);
-                    reload_parent_folders(&new, &source, &mut infos);
-                }
-                AssetSourceEvent::RemovedAsset(path)
-                | AssetSourceEvent::RemovedFolder(path)
-                | AssetSourceEvent::AddedFolder(path) => {
-                    reload_parent_folders(&path, &source, &mut infos);
-                }
-                _ => {}
-            }
-        };
-
-        for source in server.data.sources.iter() {
-            match server.data.mode {
-                AssetServerMode::Unprocessed => {
-                    if let Some(receiver) = source.event_receiver() {
-                        while let Ok(event) = receiver.try_recv() {
-                            handle_event(source.id(), event);
-                        }
-                    }
-                }
-                AssetServerMode::Processed => {
-                    if let Some(receiver) = source.processed_event_receiver() {
-                        while let Ok(event) = receiver.try_recv() {
-                            handle_event(source.id(), event);
-                        }
-                    }
-                }
-            }
-        }
-
-        bevy_tasks::cfg::multi_threaded! {
-            if {} else {
-                // drop the lock on `AssetInfos` before spawning a task that may block on it in
-                // single-threaded
-                drop(infos);
-            }
-        }
-
-        for (handle, path) in folders_to_reload {
-            // `get_path_handles` only returns Strong variants, so this is safe.
-            let index = (&handle).try_into().unwrap();
-            server.load_folder_internal(index, path);
-        }
-        for path in paths_to_reload {
-            server.reload_internal(path, true);
-        }
-
-        let mut infos = bevy_tasks::cfg::multi_threaded! {
-            if {
-                infos
-            } else {
-                // Pick the lock back up after the task got to run.
-                server.write_infos()
-            }
-        };
-        infos
-            .pending_tasks
-            .retain(|_, load_task| !load_task.is_finished());
-    });
+    world.resource_scope(|world, server: Mut<AssetServer>| {});
 }
 
 /// A system publishing asset server statistics to [`bevy_diagnostic`].
@@ -2046,8 +1012,9 @@ pub fn publish_asset_server_diagnostics(
     mut diagnostics: Diagnostics,
 ) {
     let infos = asset_server.read_infos();
+    let FileLoadStats { started_load_tasks } = infos.get_load_stats();
     diagnostics.add_measurement(&AssetServer::STARTED_LOAD_COUNT, || {
-        infos.stats.started_load_tasks as _
+        *started_load_tasks as _
     });
 }
 
@@ -2333,14 +1300,6 @@ fn format_missing_asset_ext(exts: &[String]) -> String {
         )
     } else {
         " for file with no extension".to_string()
-    }
-}
-
-impl core::fmt::Debug for AssetServer {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AssetServer")
-            .field("info", &self.data.infos.read())
-            .finish()
     }
 }
 

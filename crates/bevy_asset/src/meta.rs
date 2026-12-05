@@ -7,8 +7,8 @@
 //! but this may differ per asset storage backend.
 
 use alloc::{
-    boxed::Box,
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 use futures_lite::AsyncReadExt;
@@ -22,14 +22,12 @@ use crate::{
 use core::any::Any;
 use ron::ser::PrettyConfig;
 use serde::{Deserialize, Serialize};
-use tracing::error;
 
 /// The version of the metadata format being used.
 /// It is included in every metadata entry.
 ///
 /// This constant will be updated whenever a breaking change is made to the format.
 pub const META_FORMAT_VERSION: &str = "1.0";
-pub type MetaTransform = Box<dyn Fn(&mut dyn AssetMetaDyn) + Send + Sync>;
 
 /// Asset metadata that informs how an [`Asset`] should be handled by the asset system.
 ///
@@ -252,26 +250,57 @@ impl AssetLoader for () {
     }
 }
 
-pub(crate) fn meta_transform_settings<S: Settings>(
-    meta: &mut dyn AssetMetaDyn,
-    settings: &(impl Fn(&mut S) + Send + Sync + 'static),
-) {
-    if let Some(loader_settings) = meta.loader_settings_mut() {
-        if let Some(loader_settings) = (loader_settings as &mut dyn Any).downcast_mut::<S>() {
-            settings(loader_settings);
-        } else {
-            error!(
-                "Configured settings type {} does not match AssetLoader settings type",
-                core::any::type_name::<S>(),
-            );
-        }
-    }
+/// A function to mutate an asset's meta file before loading.
+#[derive(Clone)]
+pub(crate) struct MetaTransform {
+    /// The function that will mutate the settings.
+    func: Arc<dyn Fn(&mut dyn Settings) -> bool + Send + Sync>,
 }
 
-pub(crate) fn loader_settings_meta_transform<S: Settings>(
-    settings: impl Fn(&mut S) + Send + Sync + 'static,
-) -> MetaTransform {
-    Box::new(move |meta| meta_transform_settings(meta, &settings))
+impl MetaTransform {
+    /// Creates a new transform from the given `func`.
+    pub(crate) fn new<S: Settings>(func: impl Fn(&mut S) + Send + Sync + 'static) -> Self {
+        Self {
+            func: Arc::new(move |settings_dyn| {
+                // Unwrap is safe because we only call this function if the settings type matches.
+                let Some(settings) = (settings_dyn as &mut dyn Any).downcast_mut::<S>() else {
+                    return false;
+                };
+                func(settings);
+                true
+            }),
+        }
+    }
+
+    /// Creates a new transform which first applies the changes in `self`, then applies `func`.
+    ///
+    /// If `self` or `func` applies to the settings, the transform will return success.
+    pub(crate) fn combine<S: Settings>(
+        self,
+        func: impl Fn(&mut S) + Send + Sync + 'static,
+    ) -> Self {
+        let old_func = self.func;
+        Self {
+            func: Arc::new(move |settings_dyn| {
+                let mut success = old_func(settings_dyn);
+                if let Some(settings) = (settings_dyn as &mut dyn Any).downcast_mut::<S>() {
+                    func(settings);
+                    success = true;
+                }
+                success
+            }),
+        }
+    }
+
+    /// Tries to apply the meta transform to the provided `settings`.
+    ///
+    /// Returns [`Err`] if the settings type does not match the type of this transform.
+    pub(crate) fn try_apply(&self, settings: &mut dyn Settings) -> Result<(), ()> {
+        if !(self.func)(settings) {
+            return Err(());
+        }
+        Ok(())
+    }
 }
 
 /// This type alias records the size of an asset hash.
