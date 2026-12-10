@@ -39,11 +39,10 @@ use bevy_ecs::{
 ///
 /// # Rendering
 ///
-/// Note rendering is not executed in the main schedule by default.
-/// Instead, rendering is performed in a separate [`SubApp`]
-/// which exchanges data with the main app in between the main schedule runs.
-///
-/// See [`RenderPlugin`] and [`PipelinedRenderingPlugin`] for more details.
+/// Note when [`PipelinedRenderingPlugin`] is added, rendering does not execute within the main
+/// schedule. Instead, the main world and the render world are *synchronized* during the main
+/// schedule, after which the main world and the render world can run in parallel. See
+/// [`PipelinedRenderingPlugin`] for more.
 ///
 /// [^1]: [`StateTransition`] is inserted only if you have `bevy_state` feature enabled. It is enabled in `default` features.
 ///
@@ -52,7 +51,6 @@ use bevy_ecs::{
 /// [`OnEnter(MyComputedState)`]: https://docs.rs/bevy/latest/bevy/prelude/struct.OnEnter.html
 /// [`RenderPlugin`]: https://docs.rs/bevy/latest/bevy/render/struct.RenderPlugin.html
 /// [`PipelinedRenderingPlugin`]: https://docs.rs/bevy/latest/bevy/render/pipelined_rendering/struct.PipelinedRenderingPlugin.html
-/// [`SubApp`]: crate::SubApp
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Main;
 

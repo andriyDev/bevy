@@ -32,7 +32,6 @@ mod plugin;
 mod plugin_group;
 mod propagate;
 mod schedule_runner;
-mod sub_app;
 mod task_pool_plugin;
 #[cfg(all(any(all(unix, not(target_os = "horizon")), windows), feature = "std"))]
 mod terminal_ctrl_c_handler;
@@ -48,7 +47,6 @@ pub use plugin::*;
 pub use plugin_group::*;
 pub use propagate::*;
 pub use schedule_runner::*;
-pub use sub_app::*;
 pub use task_pool_plugin::*;
 #[cfg(all(any(all(unix, not(target_os = "horizon")), windows), feature = "std"))]
 pub use terminal_ctrl_c_handler::*;
@@ -65,7 +63,6 @@ pub mod prelude {
             PostStartup, PostUpdate, PreStartup, PreUpdate, RunFixedMainLoop,
             RunFixedMainLoopSystems, SpawnScene, Startup, Update,
         },
-        sub_app::SubApp,
         Plugin, PluginGroup, TaskPoolOptions, TaskPoolPlugin,
     };
 }

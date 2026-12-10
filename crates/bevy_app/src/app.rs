@@ -1,6 +1,4 @@
-use crate::{
-    Main, MainSchedulePlugin, PlaceholderPlugin, Plugin, Plugins, PluginsState, SubApp, SubApps,
-};
+use crate::{First, Main, MainSchedulePlugin, PlaceholderPlugin, Plugin, Plugins, PluginsState};
 use alloc::{
     boxed::Box,
     string::{String, ToString},
@@ -9,18 +7,18 @@ use alloc::{
 pub use bevy_derive::AppLabel;
 use bevy_ecs::{
     component::RequiredComponentsError,
-    error::{ErrorHandler, FallbackErrorHandler},
+    error::ErrorHandler,
     intern::Interned,
-    message::MessageCursor,
+    message::{message_update_system, MessageCursor, MessageRegistry},
     observer::IntoObserver,
     prelude::*,
     schedule::{
-        InternedSystemSet, ScheduleBuildSettings, ScheduleCleanupPolicy, ScheduleError,
-        ScheduleLabel,
+        InternedScheduleLabel, InternedSystemSet, ScheduleBuildSettings, ScheduleCleanupPolicy,
+        ScheduleError, ScheduleLabel,
     },
     system::{ScheduleSystem, SystemId, SystemInput},
 };
-use bevy_platform::collections::HashMap;
+use bevy_platform::collections::HashSet;
 #[cfg(feature = "bevy_reflect")]
 use bevy_reflect::{CreateTypeData, Reflect, TypePath};
 use core::{fmt::Debug, num::NonZero, panic::AssertUnwindSafe};
@@ -58,11 +56,6 @@ pub(crate) enum AppError {
 /// [`App`] is the primary API for writing user applications. It automates the setup of a
 /// [standard lifecycle](Main) and provides interface glue for [plugins](`Plugin`).
 ///
-/// A single [`App`] can contain multiple [`SubApp`] instances, but [`App`] methods only affect
-/// the "main" one. To access a particular [`SubApp`], use [`get_sub_app`](App::get_sub_app)
-/// or [`get_sub_app_mut`](App::get_sub_app_mut).
-///
-///
 /// # Examples
 ///
 /// Here is a simple "Hello World" Bevy app:
@@ -83,7 +76,18 @@ pub(crate) enum AppError {
 /// ```
 #[must_use]
 pub struct App {
-    pub(crate) sub_apps: SubApps,
+    /// The data of this application.
+    world: World,
+    /// List of plugins that have been added.
+    plugin_registry: Vec<Box<dyn Plugin>>,
+    /// The names of plugins that have been added to this app. (used to track duplicates and
+    /// already-registered plugins)
+    plugin_names: HashSet<String>,
+    /// Panics if an update is attempted while plugins are building.
+    plugin_build_depth: usize,
+    plugins_state: PluginsState,
+    /// The schedule that will be run by [`update`](Self::update).
+    pub update_schedule: Option<InternedScheduleLabel>,
     /// The function that will manage the app's lifecycle.
     ///
     /// Bevy provides the [`WinitPlugin`] and [`ScheduleRunnerPlugin`] for windowed and headless
@@ -97,18 +101,14 @@ pub struct App {
 
 impl Debug for App {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "App {{ sub_apps: ")?;
-        f.debug_map()
-            .entries(self.sub_apps.sub_apps.iter())
-            .finish()?;
-        write!(f, "}}")
+        write!(f, "App")
     }
 }
 
 impl Default for App {
     fn default() -> Self {
         let mut app = App::empty();
-        app.sub_apps.main.update_schedule = Some(Main.intern());
+        app.update_schedule = Some(Main.intern());
 
         #[cfg(feature = "bevy_reflect")]
         {
@@ -144,11 +144,21 @@ impl App {
     ///
     /// Use this constructor if you want to customize scheduling, exit handling, cleanup, etc.
     pub fn empty() -> App {
+        let mut world = World::new();
+        world.init_resource::<Schedules>();
+        world.resource_mut::<Schedules>().add_systems(
+            First,
+            message_update_system
+                .in_set(bevy_ecs::message::MessageUpdateSystems)
+                .run_if(bevy_ecs::message::message_update_condition),
+        );
         Self {
-            sub_apps: SubApps {
-                main: SubApp::new(),
-                sub_apps: HashMap::default(),
-            },
+            world,
+            plugin_registry: Vec::default(),
+            plugin_names: HashSet::default(),
+            plugin_build_depth: 0,
+            plugins_state: PluginsState::Adding,
+            update_schedule: None,
             runner: Box::new(run_once),
             fallback_error_handler: None,
         }
@@ -160,7 +170,23 @@ impl App {
             panic!("App::update() was called while a plugin was building.");
         }
 
-        self.sub_apps.update();
+        #[cfg(feature = "trace")]
+        let _bevy_update_span = info_span!("update").entered();
+        self.run_default_schedule();
+        self.world.clear_trackers();
+    }
+
+    /// Runs the default schedule.
+    ///
+    /// Does not clear internal trackers used for change detection.
+    pub fn run_default_schedule(&mut self) {
+        if self.is_building_plugins() {
+            panic!("App::update() was called while a plugin was building.");
+        }
+
+        if let Some(label) = self.update_schedule {
+            self.world.run_schedule(label);
+        }
     }
 
     /// Runs the [`App`] by calling its [runner](Self::set_runner).
@@ -231,10 +257,10 @@ impl App {
     // TODO: &mut self -> &self
     #[inline]
     pub fn plugins_state(&mut self) -> PluginsState {
-        let mut overall_plugins_state = match self.main_mut().plugins_state {
+        let overall_plugins_state = match self.plugins_state {
             PluginsState::Adding => {
                 let mut state = PluginsState::Ready;
-                let plugins = core::mem::take(&mut self.main_mut().plugin_registry);
+                let plugins = core::mem::take(&mut self.plugin_registry);
                 for plugin in &plugins {
                     // plugins installed to main need to see all sub-apps
                     if !plugin.ready(self) {
@@ -242,16 +268,11 @@ impl App {
                         break;
                     }
                 }
-                self.main_mut().plugin_registry = plugins;
+                self.plugin_registry = plugins;
                 state
             }
             state => state,
         };
-
-        // overall state is the earliest state of any sub-app
-        self.sub_apps.iter_mut().skip(1).for_each(|s| {
-            overall_plugins_state = overall_plugins_state.min(s.plugins_state());
-        });
 
         overall_plugins_state
     }
@@ -264,16 +285,15 @@ impl App {
         // plugins installed to main should see all sub-apps
         // do hokey pokey with a boxed zst plugin (doesn't allocate)
         let mut hokeypokey: Box<dyn Plugin> = Box::new(HokeyPokey);
-        for i in 0..self.main().plugin_registry.len() {
-            core::mem::swap(&mut self.main_mut().plugin_registry[i], &mut hokeypokey);
+        for i in 0..self.plugin_registry.len() {
+            core::mem::swap(&mut self.plugin_registry[i], &mut hokeypokey);
             #[cfg(feature = "trace")]
             let _plugin_finish_span =
                 info_span!("plugin finish", plugin = hokeypokey.name()).entered();
             hokeypokey.finish(self);
-            core::mem::swap(&mut self.main_mut().plugin_registry[i], &mut hokeypokey);
+            core::mem::swap(&mut self.plugin_registry[i], &mut hokeypokey);
         }
-        self.main_mut().plugins_state = PluginsState::Finished;
-        self.sub_apps.iter_mut().skip(1).for_each(SubApp::finish);
+        self.plugins_state = PluginsState::Finished;
     }
 
     /// Runs [`Plugin::cleanup`] for each plugin. This is usually called by the event loop after
@@ -284,21 +304,20 @@ impl App {
         // plugins installed to main should see all sub-apps
         // do hokey pokey with a boxed zst plugin (doesn't allocate)
         let mut hokeypokey: Box<dyn Plugin> = Box::new(HokeyPokey);
-        for i in 0..self.main().plugin_registry.len() {
-            core::mem::swap(&mut self.main_mut().plugin_registry[i], &mut hokeypokey);
+        for i in 0..self.plugin_registry.len() {
+            core::mem::swap(&mut self.plugin_registry[i], &mut hokeypokey);
             #[cfg(feature = "trace")]
             let _plugin_cleanup_span =
                 info_span!("plugin cleanup", plugin = hokeypokey.name()).entered();
             hokeypokey.cleanup(self);
-            core::mem::swap(&mut self.main_mut().plugin_registry[i], &mut hokeypokey);
+            core::mem::swap(&mut self.plugin_registry[i], &mut hokeypokey);
         }
-        self.main_mut().plugins_state = PluginsState::Cleaned;
-        self.sub_apps.iter_mut().skip(1).for_each(SubApp::cleanup);
+        self.plugins_state = PluginsState::Cleaned;
     }
 
     /// Returns `true` if any of the sub-apps are building plugins.
     pub(crate) fn is_building_plugins(&self) -> bool {
-        self.sub_apps.iter().any(SubApp::is_building_plugins)
+        self.plugin_build_depth > 0
     }
 
     /// Adds one or more systems to the given schedule in this app's [`Schedules`].
@@ -323,7 +342,8 @@ impl App {
         schedule: impl ScheduleLabel,
         systems: impl IntoScheduleConfigs<ScheduleSystem, M>,
     ) -> &mut Self {
-        self.main_mut().add_systems(schedule, systems);
+        let mut schedules = self.world.resource_mut::<Schedules>();
+        schedules.add_systems(schedule, systems);
         self
     }
 
@@ -356,7 +376,9 @@ impl App {
         set: impl IntoSystemSet<M>,
         policy: ScheduleCleanupPolicy,
     ) -> Result<usize, ScheduleError> {
-        self.main_mut().remove_systems_in_set(schedule, set, policy)
+        self.world.schedule_scope(schedule, |world, schedule| {
+            schedule.remove_systems_in_set(set, world, policy)
+        })
     }
 
     /// Registers a system and returns a [`SystemId`] so it can later be called by [`World::run_system`].
@@ -376,7 +398,7 @@ impl App {
         I: SystemInput + 'static,
         O: 'static,
     {
-        self.main_mut().register_system(system)
+        self.world.register_system(system)
     }
 
     /// Registers a system and returns a tracked [`SystemHandle`] so it can later
@@ -394,7 +416,7 @@ impl App {
         I: SystemInput + 'static,
         O: 'static,
     {
-        self.main_mut().register_tracked_system(system)
+        self.world.register_tracked_system(system)
     }
 
     /// Configures a collection of system sets in the provided schedule, adding any sets that do not exist.
@@ -404,7 +426,8 @@ impl App {
         schedule: impl ScheduleLabel,
         sets: impl IntoScheduleConfigs<InternedSystemSet, M>,
     ) -> &mut Self {
-        self.main_mut().configure_sets(schedule, sets);
+        let mut schedules = self.world.resource_mut::<Schedules>();
+        schedules.configure_sets(schedule, sets);
         self
     }
 
@@ -425,7 +448,10 @@ impl App {
     /// app.add_message::<MyMessage>();
     /// ```
     pub fn add_message<M: Message>(&mut self) -> &mut Self {
-        self.main_mut().add_message::<M>();
+        if !self.world.contains_resource::<Messages<M>>() {
+            MessageRegistry::register_message::<M>(self.world_mut());
+        }
+
         self
     }
 
@@ -449,7 +475,7 @@ impl App {
     ///    .insert_resource(MyCounter { counter: 0 });
     /// ```
     pub fn insert_resource<R: Resource>(&mut self, resource: R) -> &mut Self {
-        self.main_mut().insert_resource(resource);
+        self.world.insert_resource(resource);
         self
     }
 
@@ -483,7 +509,7 @@ impl App {
     ///     .init_resource::<MyCounter>();
     /// ```
     pub fn init_resource<R: Resource + FromWorld>(&mut self) -> &mut Self {
-        self.main_mut().init_resource::<R>();
+        self.world.init_resource::<R>();
         self
     }
 
@@ -526,7 +552,7 @@ impl App {
         plugin: Box<dyn Plugin>,
     ) -> Result<&mut Self, AppError> {
         debug!("added plugin: {}", plugin.name());
-        if plugin.is_unique() && self.main_mut().plugin_names.contains(plugin.name()) {
+        if plugin.is_unique() && self.plugin_names.contains(plugin.name()) {
             Err(AppError::DuplicatePlugin {
                 plugin_name: plugin.name().to_string(),
             })?;
@@ -534,12 +560,10 @@ impl App {
 
         // Reserve position in the plugin registry. If the plugin adds more plugins,
         // they'll all end up in insertion order.
-        let index = self.main().plugin_registry.len();
-        self.main_mut()
-            .plugin_registry
-            .push(Box::new(PlaceholderPlugin));
+        let index = self.plugin_registry.len();
+        self.plugin_registry.push(Box::new(PlaceholderPlugin));
 
-        self.main_mut().plugin_build_depth += 1;
+        self.plugin_build_depth += 1;
 
         #[cfg(feature = "trace")]
         let _plugin_build_span = info_span!("plugin build", plugin = plugin.name()).entered();
@@ -552,17 +576,15 @@ impl App {
         #[cfg(not(feature = "std"))]
         f();
 
-        self.main_mut()
-            .plugin_names
-            .insert(plugin.name().to_string());
-        self.main_mut().plugin_build_depth -= 1;
+        self.plugin_names.insert(plugin.name().to_string());
+        self.plugin_build_depth -= 1;
 
         #[cfg(feature = "std")]
         if let Err(payload) = result {
             resume_unwind(payload);
         }
 
-        self.main_mut().plugin_registry[index] = plugin;
+        self.plugin_registry[index] = plugin;
         Ok(self)
     }
 
@@ -571,7 +593,7 @@ impl App {
     where
         T: Plugin,
     {
-        self.main().is_plugin_added::<T>()
+        self.plugin_names.contains(core::any::type_name::<T>())
     }
 
     /// Returns a vector of references to all plugins of type `T` that have been added.
@@ -597,7 +619,10 @@ impl App {
     where
         T: Plugin,
     {
-        self.main().get_added_plugins::<T>()
+        self.plugin_registry
+            .iter()
+            .filter_map(|p| (&**p as &dyn core::any::Any).downcast_ref())
+            .collect()
     }
 
     /// Installs a [`Plugin`] collection.
@@ -662,7 +687,8 @@ impl App {
     /// See [`bevy_reflect::TypeRegistry::register`] for more information.
     #[cfg(feature = "bevy_reflect")]
     pub fn register_type<T: bevy_reflect::GetTypeRegistration>(&mut self) -> &mut Self {
-        self.main_mut().register_type::<T>();
+        let registry = self.world.resource_mut::<AppTypeRegistry>();
+        registry.write().register::<T>();
         self
     }
 
@@ -689,7 +715,8 @@ impl App {
     /// See [`bevy_reflect::TypeRegistry::register_type_data`].
     #[cfg(feature = "bevy_reflect")]
     pub fn register_type_data<T: Reflect + TypePath, D: CreateTypeData<T>>(&mut self) -> &mut Self {
-        self.main_mut().register_type_data::<T, D>();
+        let registry = self.world.resource_mut::<AppTypeRegistry>();
+        registry.write().register_type_data::<T, D>();
         self
     }
 
@@ -718,7 +745,10 @@ impl App {
         U: Reflect + TypePath,
         F: Fn(T) -> Result<U, T> + Clone + Send + Sync + 'static,
     {
-        self.main_mut().register_type_conversion(function);
+        let registry = self.world.resource_mut::<AppTypeRegistry>();
+        registry
+            .write()
+            .register_type_conversion::<T, U, _>(function);
         self
     }
 
@@ -742,7 +772,8 @@ impl App {
         T: Reflect + TypePath,
         U: Reflect + TypePath + From<T>,
     {
-        self.main_mut().register_into_type_conversion::<T, U>();
+        let registry = self.world.resource_mut::<AppTypeRegistry>();
+        registry.write().register_into_type_conversion::<T, U>();
         self
     }
 
@@ -813,7 +844,8 @@ impl App {
     where
         F: bevy_reflect::func::IntoFunction<'static, Marker> + 'static,
     {
-        self.main_mut().register_function(function);
+        let registry = self.world.resource_mut::<AppFunctionRegistry>();
+        registry.write().register(function).unwrap();
         self
     }
 
@@ -892,7 +924,8 @@ impl App {
     where
         F: bevy_reflect::func::IntoFunction<'static, Marker> + 'static,
     {
-        self.main_mut().register_function_with_name(name, function);
+        let registry = self.world.resource_mut::<AppFunctionRegistry>();
+        registry.write().register_with_name(name, function).unwrap();
         self
     }
 
@@ -1161,100 +1194,30 @@ impl App {
         self.world_mut().register_disabling_component::<C>();
     }
 
-    /// Returns a reference to the main [`SubApp`]'s [`World`]. This is the same as calling
-    /// [`app.main().world()`].
-    ///
-    /// [`app.main().world()`]: SubApp::world
+    /// Returns a reference to the [`App`]'s [`World`].
     pub fn world(&self) -> &World {
-        self.main().world()
+        &self.world
     }
 
-    /// Returns a mutable reference to the main [`SubApp`]'s [`World`]. This is the same as calling
-    /// [`app.main_mut().world_mut()`].
-    ///
-    /// [`app.main_mut().world_mut()`]: SubApp::world_mut
+    /// Returns a mutable reference to the [`App`]'s [`World`].
     pub fn world_mut(&mut self) -> &mut World {
-        self.main_mut().world_mut()
-    }
-
-    /// Returns a reference to the main [`SubApp`].
-    pub fn main(&self) -> &SubApp {
-        &self.sub_apps.main
-    }
-
-    /// Returns a mutable reference to the main [`SubApp`].
-    pub fn main_mut(&mut self) -> &mut SubApp {
-        &mut self.sub_apps.main
-    }
-
-    /// Returns a reference to the [`SubApps`] collection.
-    pub fn sub_apps(&self) -> &SubApps {
-        &self.sub_apps
-    }
-
-    /// Returns a mutable reference to the [`SubApps`] collection.
-    pub fn sub_apps_mut(&mut self) -> &mut SubApps {
-        &mut self.sub_apps
-    }
-
-    /// Returns a reference to the [`SubApp`] with the given label.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the [`SubApp`] doesn't exist.
-    pub fn sub_app(&self, label: impl AppLabel) -> &SubApp {
-        let str = label.intern();
-        self.get_sub_app(label).unwrap_or_else(|| {
-            panic!("No sub-app with label '{:?}' exists.", str);
-        })
-    }
-
-    /// Returns a reference to the [`SubApp`] with the given label.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the [`SubApp`] doesn't exist.
-    pub fn sub_app_mut(&mut self, label: impl AppLabel) -> &mut SubApp {
-        let str = label.intern();
-        self.get_sub_app_mut(label).unwrap_or_else(|| {
-            panic!("No sub-app with label '{:?}' exists.", str);
-        })
-    }
-
-    /// Returns a reference to the [`SubApp`] with the given label, if it exists.
-    pub fn get_sub_app(&self, label: impl AppLabel) -> Option<&SubApp> {
-        self.sub_apps.sub_apps.get(&label.intern())
-    }
-
-    /// Returns a mutable reference to the [`SubApp`] with the given label, if it exists.
-    pub fn get_sub_app_mut(&mut self, label: impl AppLabel) -> Option<&mut SubApp> {
-        self.sub_apps.sub_apps.get_mut(&label.intern())
-    }
-
-    /// Inserts a [`SubApp`] with the given label.
-    pub fn insert_sub_app(&mut self, label: impl AppLabel, mut sub_app: SubApp) {
-        if let Some(handler) = self.fallback_error_handler {
-            sub_app
-                .world_mut()
-                .get_resource_or_insert_with(|| FallbackErrorHandler(handler));
-        }
-        self.sub_apps.sub_apps.insert(label.intern(), sub_app);
-    }
-
-    /// Removes the [`SubApp`] with the given label, if it exists.
-    pub fn remove_sub_app(&mut self, label: impl AppLabel) -> Option<SubApp> {
-        self.sub_apps.sub_apps.remove(&label.intern())
-    }
-
-    /// Extract data from the main world into the [`SubApp`] with the given label and perform an update if it exists.
-    pub fn update_sub_app_by_label(&mut self, label: impl AppLabel) {
-        self.sub_apps.update_subapp_by_label(label);
+        &mut self.world
     }
 
     /// Inserts a new `schedule` under the provided `label`, overwriting any existing
     /// schedule with the same label.
     pub fn add_schedule(&mut self, schedule: Schedule) -> &mut Self {
-        self.main_mut().add_schedule(schedule);
+        let mut schedules = self.world.resource_mut::<Schedules>();
+        let _old_schedule = schedules.insert(schedule);
+
+        #[cfg(feature = "trace")]
+        if let Some(schedule) = _old_schedule {
+            warn!(
+                "Schedule {:?} was re-inserted, all previous configuration has been removed",
+                schedule.label()
+            );
+        }
+
         self
     }
 
@@ -1262,18 +1225,26 @@ impl App {
     ///
     /// See [`add_schedule`](Self::add_schedule) to insert an existing schedule.
     pub fn init_schedule(&mut self, label: impl ScheduleLabel) -> &mut Self {
-        self.main_mut().init_schedule(label);
+        let label = label.intern();
+        let mut schedules = self.world.resource_mut::<Schedules>();
+        if !schedules.contains(label) {
+            schedules.insert(Schedule::new(label));
+        }
         self
     }
 
     /// Returns a reference to the [`Schedule`] with the provided `label` if it exists.
     pub fn get_schedule(&self, label: impl ScheduleLabel) -> Option<&Schedule> {
-        self.main().get_schedule(label)
+        let schedules = self.world.get_resource::<Schedules>()?;
+        schedules.get(label)
     }
 
     /// Returns a mutable reference to the [`Schedule`] with the provided `label` if it exists.
     pub fn get_schedule_mut(&mut self, label: impl ScheduleLabel) -> Option<&mut Schedule> {
-        self.main_mut().get_schedule_mut(label)
+        let schedules = self.world.get_resource_mut::<Schedules>()?;
+        // We must call `.into_inner` here because the borrow checker only understands reborrows
+        // using ordinary references, not our `Mut` smart pointers.
+        schedules.into_inner().get_mut(label)
     }
 
     /// Runs function `f` with the [`Schedule`] associated with `label`.
@@ -1282,9 +1253,17 @@ impl App {
     pub fn edit_schedule(
         &mut self,
         label: impl ScheduleLabel,
-        f: impl FnMut(&mut Schedule),
+        mut f: impl FnMut(&mut Schedule),
     ) -> &mut Self {
-        self.main_mut().edit_schedule(label, f);
+        let label = label.intern();
+        let mut schedules = self.world.resource_mut::<Schedules>();
+        if !schedules.contains(label) {
+            schedules.insert(Schedule::new(label));
+        }
+
+        let schedule = schedules.get_mut(label).unwrap();
+        f(schedule);
+
         self
     }
 
@@ -1296,7 +1275,9 @@ impl App {
         &mut self,
         schedule_build_settings: ScheduleBuildSettings,
     ) -> &mut Self {
-        self.main_mut().configure_schedules(schedule_build_settings);
+        self.world_mut()
+            .resource_mut::<Schedules>()
+            .configure_schedules(schedule_build_settings);
         self
     }
 
@@ -1334,7 +1315,7 @@ impl App {
     /// app.update();
     /// ```
     pub fn allow_ambiguous_component<T: Component>(&mut self) -> &mut Self {
-        self.main_mut().allow_ambiguous_component::<T>();
+        self.world.allow_ambiguous_component::<T>();
         self
     }
 
@@ -1373,7 +1354,7 @@ impl App {
     /// app.update();
     /// ```
     pub fn allow_ambiguous_resource<T: Resource>(&mut self) -> &mut Self {
-        self.main_mut().allow_ambiguous_resource::<T>();
+        self.world.allow_ambiguous_resource::<T>();
         self
     }
 
@@ -1394,7 +1375,11 @@ impl App {
         S1: IntoSystemSet<M1>,
         S2: IntoSystemSet<M2>,
     {
-        self.main_mut().ignore_ambiguity(schedule, a, b);
+        let schedule = schedule.intern();
+        let mut schedules = self.world.resource_mut::<Schedules>();
+
+        schedules.ignore_ambiguity(schedule, a, b);
+
         self
     }
 
@@ -1406,7 +1391,7 @@ impl App {
     pub fn should_exit(&self) -> Option<AppExit> {
         let mut reader = MessageCursor::default();
 
-        let messages = self.world().get_resource::<Messages<AppExit>>()?;
+        let messages = self.world.get_resource::<Messages<AppExit>>()?;
         let mut messages = reader.read(messages);
 
         if messages.len() != 0 {
@@ -1496,11 +1481,6 @@ impl App {
             "`set_error_handler` called multiple times on same `App`"
         );
         self.fallback_error_handler = Some(handler);
-        for sub_app in self.sub_apps.iter_mut() {
-            sub_app
-                .world_mut()
-                .get_resource_or_insert_with(|| FallbackErrorHandler(handler));
-        }
         self
     }
 }
@@ -1611,7 +1591,6 @@ mod tests {
     use std::sync::Mutex;
 
     use bevy_ecs::{
-        change_detection::{DetectChanges, ResMut},
         component::Component,
         entity::Entity,
         lifecycle::RemovedComponents,
@@ -1623,7 +1602,7 @@ mod tests {
         world::{FromWorld, World},
     };
 
-    use crate::{App, AppExit, Plugin, SubApp, Update};
+    use crate::{App, AppExit, Plugin, Update};
 
     struct PluginA;
     impl Plugin for PluginA {
@@ -1773,20 +1752,20 @@ mod tests {
         app.add_plugins(PluginG);
         app.finish();
         assert_eq!(
-            app.main().plugin_registry[0].name(),
+            app.plugin_registry[0].name(),
             "bevy_app::main_schedule::MainSchedulePlugin"
         );
         assert_eq!(
-            app.main().plugin_registry[1].name(),
+            app.plugin_registry[1].name(),
             "bevy_app::app::tests::PluginA"
         );
         assert_eq!(
-            app.main().plugin_registry[2].name(),
+            app.plugin_registry[2].name(),
             "bevy_app::app::tests::PluginG"
         );
         // PluginG adds PluginB during finish
         assert_eq!(
-            app.main().plugin_registry[3].name(),
+            app.plugin_registry[3].name(),
             "bevy_app::app::tests::PluginB"
         );
     }
@@ -1928,32 +1907,6 @@ mod tests {
         app.update(); // Frame 1
         app.add_systems(Update, check_despawns.after(despawn_one_foo));
         app.update(); // Should see despawns from frames 1 & 2, but not frame 0
-    }
-
-    #[test]
-    fn test_extract_sees_changes() {
-        use super::AppLabel;
-
-        #[derive(AppLabel, Clone, Copy, Hash, PartialEq, Eq, Debug, Default)]
-        struct MySubApp;
-
-        #[derive(Resource)]
-        struct Foo(usize);
-
-        let mut app = App::new();
-        app.world_mut().insert_resource(Foo(0));
-        app.add_systems(Update, |mut foo: ResMut<Foo>| {
-            foo.0 += 1;
-        });
-
-        let mut sub_app = SubApp::new();
-        sub_app.set_extract(|main_world, _sub_world| {
-            assert!(main_world.get_resource_ref::<Foo>().unwrap().is_changed());
-        });
-
-        app.insert_sub_app(MySubApp, sub_app);
-
-        app.update();
     }
 
     #[test]
