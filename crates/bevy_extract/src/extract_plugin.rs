@@ -1,7 +1,8 @@
 use core::marker::PhantomData;
+use std::ops::DerefMut;
 
 use crate::sync_world::{despawn_temporary_entities, entity_sync_system, SyncWorldPlugin};
-use bevy_app::{App, AppLabel, Plugin, SubApp};
+use bevy_app::{App, Plugin};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     resource::Resource,
@@ -9,19 +10,19 @@ use bevy_ecs::{
         InternedScheduleLabel, InternedSystemSet, IntoScheduleConfigs, Schedule,
         ScheduleBuildSettings, ScheduleLabel, Schedules,
     },
-    world::{Mut, World},
+    world::{FromWorld, Mut, World},
 };
 use bevy_utils::default;
 
+pub trait ExtractTarget: Resource + DerefMut<Target = App> {
+    /// Creates an instance of this target from the [`App`] it should hold.
+    fn create_from_app(app: App) -> Self;
+}
+
 /// Plugin that sets up the sub app for the [`AppLabel`] and handles extracting data from the
 /// main world to the sub world.
-pub struct ExtractPlugin<L: AppLabel + Default> {
-    /// Function that gets run at the beginning of each extraction.
-    ///
-    /// Gets the main world and sub world as arguments (in that order).
-    pub pre_extract: fn(&mut World, &mut World),
-
-    marker: PhantomData<L>,
+pub struct ExtractPlugin<E: ExtractTarget> {
+    marker: PhantomData<E>,
 
     pub base_schedule: fn() -> Schedule,
     pub schedule_label: InternedScheduleLabel,
@@ -30,16 +31,14 @@ pub struct ExtractPlugin<L: AppLabel + Default> {
     pub despawn_set: InternedSystemSet,
 }
 
-impl<L: AppLabel + Default> ExtractPlugin<L> {
+impl<E: ExtractTarget> ExtractPlugin<E> {
     pub fn new(
-        pre_extract: fn(&mut World, &mut World),
         base_schedule: fn() -> Schedule,
         schedule_label: InternedScheduleLabel,
         extract_set: InternedSystemSet,
         despawn_set: InternedSystemSet,
     ) -> Self {
         Self {
-            pre_extract,
             marker: PhantomData,
             base_schedule,
             schedule_label,
@@ -49,12 +48,12 @@ impl<L: AppLabel + Default> ExtractPlugin<L> {
     }
 }
 
-impl<L: AppLabel + Default> Plugin for ExtractPlugin<L> {
+impl<E: ExtractTarget> Plugin for ExtractPlugin<E> {
     fn build(&self, app: &mut App) {
-        app.add_plugins(SyncWorldPlugin::<L>::default());
+        app.add_plugins(SyncWorldPlugin::<E>::default());
         app.init_resource::<ScratchMainWorld>();
 
-        let mut sub_app = SubApp::new();
+        let mut sub_app = App::new();
 
         let mut extract_schedule = Schedule::new(ExtractSchedule);
         // We skip applying any commands during the ExtractSchedule
@@ -75,25 +74,11 @@ impl<L: AppLabel + Default> Plugin for ExtractPlugin<L> {
                     // This set applies the commands from the extract schedule while the sub schedule
                     // is running in parallel with the main app.
                     apply_extract_commands.in_set(self.extract_set),
-                    despawn_temporary_entities::<L>.in_set(self.despawn_set),
+                    despawn_temporary_entities::<E>.in_set(self.despawn_set),
                 ),
             );
 
-        let pre_extract = self.pre_extract;
-        sub_app.set_extract(move |main_world, sub_world| {
-            pre_extract(main_world, sub_world);
-
-            {
-                #[cfg(feature = "trace")]
-                let _stage_span = bevy_log::info_span!("entity_sync").entered();
-                entity_sync_system::<L>(main_world, sub_world);
-            }
-
-            // run extract schedule
-            extract(main_world, sub_world);
-        });
-
-        app.insert_sub_app(L::default(), sub_app);
+        app.insert_resource(E::create_from_app(sub_app));
     }
 }
 
@@ -131,6 +116,18 @@ pub struct MainWorld(World);
 #[derive(Resource, Default)]
 struct ScratchMainWorld(World);
 
+/// Syncs the entities for the given [`ExtractTarget`] between the main world and the sub world,
+/// then performs extraction on all relevant entities.
+pub fn sync_and_extract<E: ExtractTarget>(main_world: &mut World, sub_world: &mut World) {
+    {
+        #[cfg(feature = "trace")]
+        let _stage_span = bevy_log::info_span!("entity_sync").entered();
+        entity_sync_system::<E>(main_world, sub_world);
+    }
+
+    extract(main_world, sub_world);
+}
+
 /// Executes the [`ExtractSchedule`] step of the processor.
 /// This updates the sub world with the extracted ECS data of the current frame.
 pub fn extract(main_world: &mut World, sub_world: &mut World) {
@@ -149,6 +146,7 @@ pub fn extract(main_world: &mut World, sub_world: &mut World) {
 #[cfg(test)]
 mod test {
     use bevy_app::{App, AppLabel, Startup};
+    use bevy_derive::{Deref, DerefMut};
     use bevy_ecs::{prelude::*, schedule::ScheduleLabel};
 
     use crate::{
@@ -164,8 +162,8 @@ mod test {
         PostCleanup,
     }
 
-    #[derive(AppLabel, Debug, Hash, PartialEq, Eq, Clone, Default, Copy)]
-    pub struct ExtractApp;
+    #[derive(Resource, Deref, DerefMut)]
+    pub struct ExtractApp(App);
 
     #[derive(ScheduleLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
     pub struct MySchedule;
