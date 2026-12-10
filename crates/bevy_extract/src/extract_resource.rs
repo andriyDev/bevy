@@ -15,7 +15,7 @@ use crate::{Extract, ExtractSchedule};
 /// The marker type `F` is only used as a way to bypass the orphan rules. To
 /// implement the trait for a foreign type you can use a local type as the
 /// marker, e.g. the type of the plugin that calls [`ExtractResourcePlugin`].
-pub trait ExtractResource<L: AppLabel, F = ()>: Resource {
+pub trait ExtractResource<T: Send + Sync + 'static, F = ()>: Resource {
     type Source: Resource;
 
     /// Defines how the resource is transferred into the "sub world".
@@ -30,25 +30,27 @@ pub trait ExtractResource<L: AppLabel, F = ()>: Resource {
 /// The marker type `F` is only used as a way to bypass the orphan rules. To
 /// implement the trait for a foreign type you can use a local type as the
 /// marker, e.g. the type of the plugin that calls [`ExtractResourcePlugin`].
-pub struct ExtractResourcePlugin<R: ExtractResource<L, F>, L: AppLabel, F = ()>(
-    PhantomData<(R, L, F)>,
+pub struct ExtractResourcePlugin<R: ExtractResource<T, F>, T: Send + Sync + 'static, F = ()>(
+    PhantomData<(R, T, F)>,
 );
 
-impl<R: ExtractResource<L, F>, L: AppLabel, F> Default for ExtractResourcePlugin<R, L, F> {
+impl<R: ExtractResource<T, F>, T: Send + Sync + 'static, F> Default
+    for ExtractResourcePlugin<R, T, F>
+{
     fn default() -> Self {
         Self(PhantomData)
     }
 }
 
 impl<
-        R: ExtractResource<L, F, Mutability = Mutable>,
-        L: AppLabel + Default,
+        R: ExtractResource<T, F, Mutability = Mutable>,
+        T: AppLabel + Default,
         F: 'static + Send + Sync,
-    > Plugin for ExtractResourcePlugin<R, L, F>
+    > Plugin for ExtractResourcePlugin<R, T, F>
 {
     fn build(&self, app: &mut App) {
-        if let Some(sub_app) = app.get_sub_app_mut(L::default()) {
-            sub_app.add_systems(ExtractSchedule, extract_resource::<R, L, F>);
+        if let Some(sub_app) = app.get_sub_app_mut(T::default()) {
+            sub_app.add_systems(ExtractSchedule, extract_resource::<R, T, F>);
         } else {
             once!(bevy_log::error!(
                 "Sub app did not exist when trying to add `extract_resource` for <{}>.",
@@ -59,7 +61,11 @@ impl<
 }
 
 /// This system extracts the resource of the corresponding [`Resource`] type
-pub fn extract_resource<R: ExtractResource<L, F, Mutability = Mutable>, L: AppLabel, F>(
+pub fn extract_resource<
+    R: ExtractResource<T, F, Mutability = Mutable>,
+    T: Send + Sync + 'static,
+    F,
+>(
     mut commands: Commands,
     main_resource: Extract<Option<Res<R::Source>>>,
     target_resource: Option<ResMut<R>>,

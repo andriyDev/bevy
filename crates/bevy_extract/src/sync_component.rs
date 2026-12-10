@@ -1,6 +1,6 @@
 use core::marker::PhantomData;
 
-use bevy_app::{App, AppLabel, Plugin};
+use bevy_app::{App, Plugin};
 use bevy_ecs::{
     bundle::{Bundle, NoBundleEffect},
     component::Component,
@@ -28,11 +28,11 @@ use bevy_log::warn_once;
 ///
 /// [`ExtractComponentPlugin`]: crate::extract_component::ExtractComponentPlugin
 /// [`SyncWorldPlugin`]: crate::sync_world::SyncWorldPlugin
-pub struct SyncComponentPlugin<C, L: AppLabel, F = ()>(PhantomData<(C, L, F)>);
+pub struct SyncComponentPlugin<C, T: Send + Sync + 'static, F = ()>(PhantomData<(C, T, F)>);
 
 // pub type SyncComponentPlugin<C, F = ()> = SyncComponentPlugin<C, RenderApp, F>;
 
-impl<C: SyncComponent<L, F>, L: AppLabel, F> Default for SyncComponentPlugin<C, L, F> {
+impl<C: SyncComponent<T, F>, T: Send + Sync + 'static, F> Default for SyncComponentPlugin<C, T, F> {
     fn default() -> Self {
         Self(PhantomData)
     }
@@ -46,7 +46,7 @@ impl<C: SyncComponent<L, F>, L: AppLabel, F> Default for SyncComponentPlugin<C, 
 /// marker, e.g. the type of the plugin that calls [`SyncComponentPlugin`].
 ///
 /// [`ExtractComponent`]: crate::extract_component::ExtractComponent
-pub trait SyncComponent<L: AppLabel, F = ()>: Component {
+pub trait SyncComponent<T: Send + Sync + 'static, F = ()>: Component {
     /// Describes what components should be removed from the sub world if the
     /// implementing component is removed.
     type Target: Bundle<Effect: NoBundleEffect>;
@@ -54,22 +54,19 @@ pub trait SyncComponent<L: AppLabel, F = ()>: Component {
     // type Target: Bundle<Effect: NoBundleEffect> = Self;
 }
 
-impl<
-        C: SyncComponent<L, F>,
-        L: AppLabel + Default + Clone + Copy + Eq,
-        F: Send + Sync + 'static,
-    > Plugin for SyncComponentPlugin<C, L, F>
+impl<C: SyncComponent<T, F>, T: Send + Sync + 'static, F: Send + Sync + 'static> Plugin
+    for SyncComponentPlugin<C, T, F>
 {
     fn build(&self, app: &mut App) {
-        app.register_required_components::<C, SyncToSubWorld<L>>();
+        app.register_required_components::<C, SyncToSubWorld<T>>();
 
         app.add_observer(
-            |remove: On<Remove<C>>, maybe_pending: Option<ResMut<PendingSyncEntity<L>>>| {
+            |remove: On<Remove<C>>, maybe_pending: Option<ResMut<PendingSyncEntity<T>>>| {
                 let Some(mut pending) = maybe_pending else {
                     warn_once!("A component with sync plugin was removed, but the sub world does not exist, so there is nothing to sync. Skip sync to sub world.");
                     return;
                 };
-                pending.push(EntityRecord::<L>::ComponentRemoved(
+                pending.push(EntityRecord::<T>::ComponentRemoved(
                     remove.entity,
                     |mut entity| {
                         entity.remove::<C::Target>();

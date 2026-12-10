@@ -25,7 +25,7 @@ pub use bevy_extract_macros::ExtractComponent;
 /// The marker type `F` is only used as a way to bypass the orphan rules. To
 /// implement the trait for a foreign type you can use a local type as the
 /// marker, e.g. the type of the plugin that calls [`ExtractComponentPlugin`].
-pub trait ExtractComponent<L: AppLabel, F = ()>: SyncComponent<L, F> {
+pub trait ExtractComponent<T: Send + Sync + 'static, F = ()>: SyncComponent<T, F> {
     /// ECS [`ReadOnlyQueryData`] to fetch the components to extract.
     type QueryData: ReadOnlyQueryData;
     /// Filters the entities with additional constraints.
@@ -55,12 +55,12 @@ pub trait ExtractComponent<L: AppLabel, F = ()>: SyncComponent<L, F> {
 /// The marker type `F` is only used as a way to bypass the orphan rules. To
 /// implement the trait for a foreign type you can use a local type as the
 /// marker, e.g. the type of the plugin that calls [`ExtractComponentPlugin`].
-pub struct ExtractComponentPlugin<C, L: AppLabel, F = ()> {
+pub struct ExtractComponentPlugin<C, T, F = ()> {
     only_extract_visible: bool,
-    marker: PhantomData<fn() -> (C, L, F)>,
+    marker: PhantomData<fn() -> (C, T, F)>,
 }
 
-impl<C, L: AppLabel, F> Default for ExtractComponentPlugin<C, L, F> {
+impl<C, T, F> Default for ExtractComponentPlugin<C, T, F> {
     fn default() -> Self {
         Self {
             only_extract_visible: false,
@@ -69,7 +69,7 @@ impl<C, L: AppLabel, F> Default for ExtractComponentPlugin<C, L, F> {
     }
 }
 
-impl<C, L: AppLabel, F> ExtractComponentPlugin<C, L, F> {
+impl<C, T, F> ExtractComponentPlugin<C, T, F> {
     pub fn extract_visible() -> Self {
         Self {
             only_extract_visible: true,
@@ -78,11 +78,8 @@ impl<C, L: AppLabel, F> ExtractComponentPlugin<C, L, F> {
     }
 }
 
-impl<
-        C: ExtractComponent<L, F>,
-        L: AppLabel + Default + Clone + Copy + Eq,
-        F: 'static + Send + Sync,
-    > Plugin for ExtractComponentPlugin<C, L, F>
+impl<C: ExtractComponent<L, F>, L: AppLabel + Default, F: 'static + Send + Sync> Plugin
+    for ExtractComponentPlugin<C, L, F>
 {
     fn build(&self, app: &mut App) {
         app.add_plugins(SyncComponentPlugin::<C, L, F>::default());
@@ -98,10 +95,10 @@ impl<
 }
 
 /// This system extracts all components of the corresponding [`ExtractComponent`], for entities that are synced via [`crate::sync_world::SyncToSubWorld`].
-fn extract_components<C: ExtractComponent<L, F>, L: AppLabel + Clone + Copy + Eq, F>(
+fn extract_components<C: ExtractComponent<T, F>, T: Send + Sync + 'static, F>(
     mut commands: Commands,
     mut previous_len: Local<usize>,
-    query: Extract<Query<(SubEntity<L>, C::QueryData), C::QueryFilter>>,
+    query: Extract<Query<(SubEntity<T>, C::QueryData), C::QueryFilter>>,
 ) {
     let mut values = Vec::with_capacity(*previous_len);
     for (entity, query_item) in &query {
@@ -116,10 +113,10 @@ fn extract_components<C: ExtractComponent<L, F>, L: AppLabel + Clone + Copy + Eq
 }
 
 /// This system extracts all components of the corresponding [`ExtractComponent`], for entities that are visible and synced via [`crate::sync_world::SyncToSubWorld`].
-fn extract_visible_components<C: ExtractComponent<L, F>, L: AppLabel + Clone + Copy + Eq, F>(
+fn extract_visible_components<C: ExtractComponent<T, F>, T: Send + Sync + 'static, F>(
     mut commands: Commands,
     mut previous_len: Local<usize>,
-    query: Extract<Query<(SubEntity<L>, &ViewVisibility, C::QueryData), C::QueryFilter>>,
+    query: Extract<Query<(SubEntity<T>, &ViewVisibility, C::QueryData), C::QueryFilter>>,
 ) {
     let mut values = Vec::with_capacity(*previous_len);
     for (entity, view_visibility, query_item) in &query {

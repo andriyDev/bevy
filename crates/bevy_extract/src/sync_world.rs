@@ -1,6 +1,6 @@
 use core::marker::PhantomData;
 
-use bevy_app::{AppLabel, Plugin};
+use bevy_app::Plugin;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::entity::hash_map::EntityEquivalentHashMap;
 use bevy_ecs::entity::hash_set::EntityEquivalentHashSet;
@@ -85,23 +85,28 @@ use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 /// [`ExtractComponentPlugin`]: crate::extract_component::ExtractComponentPlugin
 /// [`SyncComponentPlugin`]: crate::sync_component::SyncComponentPlugin
 /// [`Asset`]: https://docs.rs/bevy/latest/bevy/asset/trait.Asset.html
-#[derive(Default)]
-pub struct SyncWorldPlugin<L: AppLabel>(PhantomData<L>);
+pub struct SyncWorldPlugin<T>(PhantomData<T>);
 
-impl<L: AppLabel + Default + Clone + Copy + Eq> Plugin for SyncWorldPlugin<L> {
+impl<T> Default for SyncWorldPlugin<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<T: Send + Sync + 'static> Plugin for SyncWorldPlugin<T> {
     fn build(&self, app: &mut bevy_app::App) {
-        app.init_resource::<PendingSyncEntity<L>>();
+        app.init_resource::<PendingSyncEntity<T>>();
         app.add_observer(
-            |add: On<Add<SyncToSubWorld<L>>>, mut pending: ResMut<PendingSyncEntity<L>>| {
-                pending.push(EntityRecord::<L>::Added(add.entity));
+            |add: On<Add<SyncToSubWorld<T>>>, mut pending: ResMut<PendingSyncEntity<T>>| {
+                pending.push(EntityRecord::<T>::Added(add.entity));
             },
         );
         app.add_observer(
-            |remove: On<Remove<SyncToSubWorld<L>>>,
-             mut pending: ResMut<PendingSyncEntity<L>>,
-             query: Query<&SubEntity<L>>| {
+            |remove: On<Remove<SyncToSubWorld<T>>>,
+             mut pending: ResMut<PendingSyncEntity<T>>,
+             query: Query<&SubEntity<T>>| {
                 if let Ok(e) = query.get(remove.entity) {
-                    pending.push(EntityRecord::<L>::Removed(*e));
+                    pending.push(EntityRecord::<T>::Removed(*e));
                 };
             },
         );
@@ -118,38 +123,79 @@ impl<L: AppLabel + Default + Clone + Copy + Eq> Plugin for SyncWorldPlugin<L> {
 ///
 /// [`ExtractComponentPlugin`]: crate::extract_component::ExtractComponentPlugin
 /// [`SyncComponentPlugin`]: crate::sync_component::SyncComponentPlugin
-#[derive(Component, Copy, Clone, Debug, Default)]
+#[derive(Component, Debug)]
 #[component(storage = "SparseSet")]
-pub struct SyncToSubWorld<L: AppLabel + Default + Clone>(PhantomData<L>);
+pub struct SyncToSubWorld<T: Send + Sync + 'static>(PhantomData<T>);
+
+impl<T: Send + Sync + 'static> Default for SyncToSubWorld<T> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T: Send + Sync + 'static> Clone for SyncToSubWorld<T> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T: Send + Sync + 'static> Copy for SyncToSubWorld<T> {}
 
 /// Component added on the main world entities that are synced to the Sub World in order to keep track of the corresponding sub world entity.
 ///
 /// Can also be used as a newtype wrapper for sub world entities.
-#[derive(Component, Deref, Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Component, Deref, Debug)]
 #[component(clone_behavior = Ignore)]
-pub struct SubEntity<L: AppLabel + Clone + Copy + Eq>(#[deref] Entity, PhantomData<L>);
+pub struct SubEntity<T: Send + Sync + 'static>(#[deref] Entity, PhantomData<T>);
 
-impl<L: AppLabel + Clone + Copy + Eq> SubEntity<L> {
+impl<T: Send + Sync + 'static> SubEntity<T> {
     #[inline]
     pub fn id(&self) -> Entity {
         self.0
     }
 }
 
-impl<L: AppLabel + Clone + Copy + Eq> From<Entity> for SubEntity<L> {
+impl<T: Send + Sync + 'static> From<Entity> for SubEntity<T> {
     fn from(entity: Entity) -> Self {
         SubEntity(entity, PhantomData)
     }
 }
 
-impl<L: AppLabel + Clone + Copy + Eq> ContainsEntity for SubEntity<L> {
+impl<T: Send + Sync + 'static> ContainsEntity for SubEntity<T> {
     fn entity(&self) -> Entity {
         self.id()
     }
 }
 
-// SAFETY: SubEntity is a newtype around Entity that derives its comparison traits.
-unsafe impl<L: AppLabel + Clone + Copy + Eq> EntityEquivalent for SubEntity<L> {}
+impl<T: Send + Sync + 'static> Clone for SubEntity<T> {
+    fn clone(&self) -> Self {
+        Self(self.0, PhantomData)
+    }
+}
+
+impl<T: Send + Sync + 'static> Copy for SubEntity<T> {}
+
+impl<T: Send + Sync + 'static> PartialEq for SubEntity<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq(&other.0)
+    }
+
+    fn ne(&self, other: &Self) -> bool {
+        self.0.ne(&other.0)
+    }
+}
+
+impl<T: Send + Sync + 'static> Eq for SubEntity<T> {}
+
+impl<T: Send + Sync + 'static> core::hash::Hash for SubEntity<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+// SAFETY: SubEntity is a newtype around Entity and all its comparison traits just defer to its
+// Entity field.
+unsafe impl<T: Send + Sync + 'static> EntityEquivalent for SubEntity<T> {}
 
 /// Component added on the sub world entities to keep track of the corresponding main world entity.
 ///
@@ -192,50 +238,73 @@ pub type MainEntityHashMap<V> = EntityEquivalentHashMap<MainEntity, V>;
 pub type MainEntityHashSet = EntityEquivalentHashSet<MainEntity>;
 
 /// Marker component that indicates that its entity needs to be despawned at the end of the frame.
-#[derive(Component, Copy, Clone, Debug, Default, Reflect)]
+#[derive(Component, Debug, Reflect)]
 #[reflect(Component, Default, Clone)]
-pub struct TemporaryEntity<L: AppLabel + Clone + Eq + Copy + Default>(PhantomData<L>);
+pub struct TemporaryEntity<T: Send + Sync + 'static>(PhantomData<T>);
+
+impl<T: Send + Sync + 'static> Default for TemporaryEntity<T> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T: Send + Sync + 'static> Clone for TemporaryEntity<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Send + Sync + 'static> Copy for TemporaryEntity<T> {}
 
 /// A record enum to what entities with [`SyncToSubWorld`] have been added or removed.
 #[derive(Debug)]
-pub(crate) enum EntityRecord<L: AppLabel + Clone + Copy + Eq> {
+pub(crate) enum EntityRecord<T: Send + Sync + 'static> {
     /// When an entity is spawned on the main world, notify the sub world so that it can spawn a corresponding
     /// entity. This contains the main world entity.
     Added(Entity),
     /// When an entity is despawned on the main world, notify the sub world so that the corresponding entity can be
     /// despawned. This contains the sub world entity.
-    Removed(SubEntity<L>),
+    Removed(SubEntity<T>),
     /// When a component is removed from an entity, notify the sub world so that the corresponding component can be
     /// removed. This contains the main world entity.
     ComponentRemoved(Entity, fn(EntityWorldMut<'_>)),
 }
 
 // Entity Record in MainWorld pending to Sync
-#[derive(Resource, Default, Deref, DerefMut)]
-pub(crate) struct PendingSyncEntity<L: AppLabel + Clone + Copy + Eq> {
+#[derive(Resource, Deref, DerefMut)]
+pub(crate) struct PendingSyncEntity<T: Send + Sync + 'static> {
     #[deref]
-    records: Vec<EntityRecord<L>>,
-    marker: PhantomData<L>,
+    records: Vec<EntityRecord<T>>,
+    marker: PhantomData<T>,
 }
 
-pub(crate) fn entity_sync_system<L: AppLabel + Clone + Copy + Eq>(
+impl<T: Send + Sync + 'static> Default for PendingSyncEntity<T> {
+    fn default() -> Self {
+        Self {
+            records: Default::default(),
+            marker: Default::default(),
+        }
+    }
+}
+
+pub(crate) fn entity_sync_system<T: Send + Sync + 'static>(
     main_world: &mut World,
     sub_world: &mut World,
 ) {
-    main_world.resource_scope(|world, mut pending: Mut<PendingSyncEntity<L>>| {
+    main_world.resource_scope(|world, mut pending: Mut<PendingSyncEntity<T>>| {
         // TODO : batching record
         for record in pending.drain(..) {
             match record {
                 EntityRecord::Added(e) => {
                     if let Ok(mut main_entity) = world.get_entity_mut(e) {
-                        match main_entity.entry::<SubEntity<L>>() {
+                        match main_entity.entry::<SubEntity<T>>() {
                             bevy_ecs::world::ComponentEntry::Occupied(_) => {
                                 panic!("Attempting to synchronize an entity that has already been synchronized!");
                             }
                             bevy_ecs::world::ComponentEntry::Vacant(entry) => {
                                 let id = sub_world.spawn(MainEntity(e)).id();
 
-                                entry.insert(SubEntity::<L>(id, PhantomData));
+                                entry.insert(SubEntity::<T>(id, PhantomData));
                             }
                         };
                     }
@@ -246,7 +315,7 @@ pub(crate) fn entity_sync_system<L: AppLabel + Clone + Copy + Eq>(
                     };
                 }
                 EntityRecord::ComponentRemoved(main_entity, removal_function) => {
-                    let Some(sub_entity) = world.get::<SubEntity<L>>(main_entity) else {
+                    let Some(sub_entity) = world.get::<SubEntity<T>>(main_entity) else {
                         continue;
                     };
                     if let Ok(sub_world_entity) = sub_world.get_entity_mut(sub_entity.id()) {
@@ -258,9 +327,9 @@ pub(crate) fn entity_sync_system<L: AppLabel + Clone + Copy + Eq>(
     });
 }
 
-pub(crate) fn despawn_temporary_entities<L: AppLabel + Copy + Default + Eq>(
+pub(crate) fn despawn_temporary_entities<T: Send + Sync + 'static>(
     world: &mut World,
-    state: &mut SystemState<Query<Entity, With<TemporaryEntity<L>>>>,
+    state: &mut SystemState<Query<Entity, With<TemporaryEntity<T>>>>,
     mut local: Local<Vec<Entity>>,
 ) {
     let query = state.get(world).unwrap();
@@ -281,7 +350,6 @@ pub(crate) fn despawn_temporary_entities<L: AppLabel + Copy + Default + Eq>(
 mod sub_entities_world_query_impls {
     use super::{MainEntity, SubEntity};
 
-    use bevy_app::AppLabel;
     use bevy_ecs::{
         archetype::{Archetype, ArchetypeId},
         change_detection::Tick,
@@ -297,9 +365,9 @@ mod sub_entities_world_query_impls {
 
     // SAFETY: defers completely to `&SubEntity` implementation,
     // and then only modifies the output safely.
-    unsafe impl<L: AppLabel + Clone + Copy + Eq> WorldQuery for SubEntity<L> {
-        type Fetch<'w> = <&'static SubEntity<L> as WorldQuery>::Fetch<'w>;
-        type State = <&'static SubEntity<L> as WorldQuery>::State;
+    unsafe impl<T: Send + Sync + 'static> WorldQuery for SubEntity<T> {
+        type Fetch<'w> = <&'static SubEntity<T> as WorldQuery>::Fetch<'w>;
+        type State = <&'static SubEntity<T> as WorldQuery>::State;
 
         fn shrink_fetch<'wlong: 'wshort, 'wshort>(
             fetch: Self::Fetch<'wlong>,
@@ -316,11 +384,11 @@ mod sub_entities_world_query_impls {
         ) -> Self::Fetch<'w> {
             // SAFETY: defers to the `&T` implementation, with T set to `SubEntity`.
             unsafe {
-                <&SubEntity<L> as WorldQuery>::init_fetch(world, component_id, last_run, this_run)
+                <&SubEntity<T> as WorldQuery>::init_fetch(world, component_id, last_run, this_run)
             }
         }
 
-        const IS_DENSE: bool = <&'static SubEntity<L> as WorldQuery>::IS_DENSE;
+        const IS_DENSE: bool = <&'static SubEntity<T> as WorldQuery>::IS_DENSE;
 
         #[inline]
         unsafe fn set_archetype<'w, 's>(
@@ -333,7 +401,7 @@ mod sub_entities_world_query_impls {
         ) {
             // SAFETY: defers to the `&T` implementation, with T set to `SubEntity`.
             unsafe {
-                <&SubEntity<L> as WorldQuery>::set_archetype(
+                <&SubEntity<T> as WorldQuery>::set_archetype(
                     fetch,
                     component_id,
                     archetype_id,
@@ -353,12 +421,12 @@ mod sub_entities_world_query_impls {
         ) {
             // SAFETY: defers to the `&T` implementation, with T set to `SubEntity`.
             unsafe {
-                <&SubEntity<L> as WorldQuery>::set_table(fetch, &component_id, table_id, table);
+                <&SubEntity<T> as WorldQuery>::set_table(fetch, &component_id, table_id, table);
             }
         }
 
         fn update_component_access(&component_id: &ComponentId, access: &mut FilteredAccess) {
-            <&SubEntity<L> as WorldQuery>::update_component_access(&component_id, access);
+            <&SubEntity<T> as WorldQuery>::update_component_access(&component_id, access);
         }
 
         fn init_nested_access(
@@ -369,18 +437,18 @@ mod sub_entities_world_query_impls {
         }
 
         fn init_state(world: &mut World) -> ComponentId {
-            <&SubEntity<L> as WorldQuery>::init_state(world)
+            <&SubEntity<T> as WorldQuery>::init_state(world)
         }
 
         fn get_state(components: &Components) -> Option<Self::State> {
-            <&SubEntity<L> as WorldQuery>::get_state(components)
+            <&SubEntity<T> as WorldQuery>::get_state(components)
         }
 
         fn matches_component_set(
             &state: &ComponentId,
             set_contains_id: &impl Fn(ComponentId) -> bool,
         ) -> bool {
-            <&SubEntity<L> as WorldQuery>::matches_component_set(&state, set_contains_id)
+            <&SubEntity<T> as WorldQuery>::matches_component_set(&state, set_contains_id)
         }
 
         fn update_archetypes(_state: &mut Self::State, _world: UnsafeWorldCell) {}
@@ -388,10 +456,10 @@ mod sub_entities_world_query_impls {
 
     // SAFETY: Component access of Self::ReadOnly is a subset of Self.
     // Self::ReadOnly matches exactly the same archetypes/tables as Self.
-    unsafe impl<L: AppLabel + Clone + Copy + Eq> QueryData for SubEntity<L> {
+    unsafe impl<T: Send + Sync + 'static> QueryData for SubEntity<T> {
         const IS_READ_ONLY: bool = true;
         const IS_ARCHETYPAL: bool = <&MainEntity as QueryData>::IS_ARCHETYPAL;
-        type ReadOnly = SubEntity<L>;
+        type ReadOnly = SubEntity<T>;
         type Item<'w, 's> = Entity;
 
         fn shrink<'wlong: 'wshort, 'wshort, 's>(
@@ -409,29 +477,29 @@ mod sub_entities_world_query_impls {
         ) -> Option<Self::Item<'w, 's>> {
             // SAFETY: defers to the `&T` implementation, with T set to `SubEntity`.
             let component =
-                unsafe { <&SubEntity<L> as QueryData>::fetch(state, fetch, entity, table_row) };
+                unsafe { <&SubEntity<T> as QueryData>::fetch(state, fetch, entity, table_row) };
             component.map(SubEntity::id)
         }
 
         fn iter_access(
             state: &Self::State,
         ) -> impl Iterator<Item = bevy_ecs::query::EcsAccessType<'_>> {
-            <&SubEntity<L> as QueryData>::iter_access(state)
+            <&SubEntity<T> as QueryData>::iter_access(state)
         }
     }
 
     /// SAFETY: access is read only and only on the current entity
-    unsafe impl<L: AppLabel + Clone + Copy + Eq> IterQueryData for SubEntity<L> {}
+    unsafe impl<T: Send + Sync + 'static> IterQueryData for SubEntity<T> {}
 
     /// SAFETY: access is read only
-    unsafe impl<L: AppLabel + Clone + Copy + Eq> ReadOnlyQueryData for SubEntity<L> {}
+    unsafe impl<T: Send + Sync + 'static> ReadOnlyQueryData for SubEntity<T> {}
 
     /// SAFETY: access is only on the current entity
-    unsafe impl<L: AppLabel + Clone + Copy + Eq> SingleEntityQueryData for SubEntity<L> {}
+    unsafe impl<T: Send + Sync + 'static> SingleEntityQueryData for SubEntity<T> {}
 
-    impl<L: AppLabel + Clone + Copy + Eq> ArchetypeQueryData for SubEntity<L> {}
+    impl<T: Send + Sync + 'static> ArchetypeQueryData for SubEntity<T> {}
 
-    impl<L: AppLabel + Clone + Copy + Eq> ReleaseStateQueryData for SubEntity<L> {
+    impl<T: Send + Sync + 'static> ReleaseStateQueryData for SubEntity<T> {
         fn release_state<'w>(item: Self::Item<'w, '_>) -> Self::Item<'w, 'static> {
             item
         }

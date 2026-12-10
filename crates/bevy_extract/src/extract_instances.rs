@@ -28,7 +28,7 @@ use crate::{Extract, ExtractSchedule};
 /// This is essentially the same as
 /// [`ExtractComponent`](crate::extract_component::ExtractComponent), but
 /// higher-performance because it avoids the ECS overhead.
-pub trait ExtractInstance<L: AppLabel>: Send + Sync + Sized + 'static {
+pub trait ExtractInstance<T: Send + Sync + 'static>: Send + Sync + Sized + 'static {
     /// ECS [`ReadOnlyQueryData`] to fetch the components to extract.
     type QueryData: ReadOnlyQueryData;
     /// Filters the entities with additional constraints.
@@ -44,36 +44,36 @@ pub trait ExtractInstance<L: AppLabel>: Send + Sync + Sized + 'static {
 /// Therefore it sets up the [`ExtractSchedule`] step for the specified
 /// [`ExtractedInstances`].
 #[derive(Default)]
-pub struct ExtractInstancesPlugin<EI, L>
+pub struct ExtractInstancesPlugin<EI, T>
 where
-    EI: ExtractInstance<L>,
-    L: AppLabel,
+    EI: ExtractInstance<T>,
+    T: Send + Sync + 'static,
 {
     only_extract_visible: bool,
-    marker: PhantomData<fn() -> (L, EI)>,
+    marker: PhantomData<fn() -> (T, EI)>,
 }
 
 /// Stores all extract instances of a type in the sub world.
 #[derive(Resource, Deref, DerefMut)]
-pub struct ExtractedInstances<EI, L>(#[deref] MainEntityHashMap<EI>, PhantomData<L>)
+pub struct ExtractedInstances<EI, T>(#[deref] MainEntityHashMap<EI>, PhantomData<T>)
 where
-    EI: ExtractInstance<L>,
-    L: AppLabel;
+    EI: ExtractInstance<T>,
+    T: Send + Sync + 'static;
 
-impl<EI, L> Default for ExtractedInstances<EI, L>
+impl<EI, T> Default for ExtractedInstances<EI, T>
 where
-    EI: ExtractInstance<L>,
-    L: AppLabel,
+    EI: ExtractInstance<T>,
+    T: Send + Sync + 'static,
 {
     fn default() -> Self {
         Self(Default::default(), PhantomData)
     }
 }
 
-impl<EI, L> ExtractInstancesPlugin<EI, L>
+impl<EI, T> ExtractInstancesPlugin<EI, T>
 where
-    EI: ExtractInstance<L>,
-    L: AppLabel,
+    EI: ExtractInstance<T>,
+    T: Send + Sync + 'static,
 {
     /// Creates a new [`ExtractInstancesPlugin`] that unconditionally extracts to
     /// the sub world, whether the entity is visible or not.
@@ -94,29 +94,29 @@ where
     }
 }
 
-impl<EI, L> Plugin for ExtractInstancesPlugin<EI, L>
+impl<EI, T> Plugin for ExtractInstancesPlugin<EI, T>
 where
-    EI: ExtractInstance<L>,
-    L: AppLabel + Default,
+    EI: ExtractInstance<T>,
+    T: AppLabel + Default,
 {
     fn build(&self, app: &mut App) {
-        if let Some(sub_app) = app.get_sub_app_mut(L::default()) {
-            sub_app.init_resource::<ExtractedInstances<EI, L>>();
+        if let Some(sub_app) = app.get_sub_app_mut(T::default()) {
+            sub_app.init_resource::<ExtractedInstances<EI, T>>();
             if self.only_extract_visible {
-                sub_app.add_systems(ExtractSchedule, extract_visible::<EI, L>);
+                sub_app.add_systems(ExtractSchedule, extract_visible::<EI, T>);
             } else {
-                sub_app.add_systems(ExtractSchedule, extract_all::<EI, L>);
+                sub_app.add_systems(ExtractSchedule, extract_all::<EI, T>);
             }
         }
     }
 }
 
-fn extract_all<EI, L>(
-    mut extracted_instances: ResMut<ExtractedInstances<EI, L>>,
+fn extract_all<EI, T>(
+    mut extracted_instances: ResMut<ExtractedInstances<EI, T>>,
     query: Extract<Query<(Entity, EI::QueryData), EI::QueryFilter>>,
 ) where
-    EI: ExtractInstance<L>,
-    L: AppLabel,
+    EI: ExtractInstance<T>,
+    T: Send + Sync + 'static,
 {
     extracted_instances.clear();
     for (entity, other) in &query {
@@ -126,12 +126,12 @@ fn extract_all<EI, L>(
     }
 }
 
-fn extract_visible<EI, L>(
-    mut extracted_instances: ResMut<ExtractedInstances<EI, L>>,
+fn extract_visible<EI, T>(
+    mut extracted_instances: ResMut<ExtractedInstances<EI, T>>,
     query: Extract<Query<(Entity, &ViewVisibility, EI::QueryData), EI::QueryFilter>>,
 ) where
-    EI: ExtractInstance<L>,
-    L: AppLabel,
+    EI: ExtractInstance<T>,
+    T: Send + Sync + 'static,
 {
     extracted_instances.clear();
     for (entity, view_visibility, other) in &query {

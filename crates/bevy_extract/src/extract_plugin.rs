@@ -49,7 +49,7 @@ impl<L: AppLabel + Default> ExtractPlugin<L> {
     }
 }
 
-impl<L: AppLabel + Default + Copy + Eq> Plugin for ExtractPlugin<L> {
+impl<L: AppLabel + Default> Plugin for ExtractPlugin<L> {
     fn build(&self, app: &mut App) {
         app.add_plugins(SyncWorldPlugin::<L>::default());
         app.init_resource::<ScratchMainWorld>();
