@@ -632,7 +632,7 @@ impl<'a> LoadContext<'a> {
     /// Reads the asset at the given path and returns its reader.
     pub async fn read_asset<'b>(
         &'b mut self,
-        path: impl Into<AssetPath<'b>>,
+        path: impl Into<AssetPath<'_>>,
     ) -> Result<Box<dyn Reader + 'b>, ReadAssetError> {
         let path = path.into();
         if path.path() == Path::new("") {

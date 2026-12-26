@@ -102,7 +102,7 @@ impl Stream for DirReader {
 impl AssetReader for FileAssetReader {
     async fn read<'a>(
         &'a self,
-        path: CowArc<'a, Path>,
+        path: CowArc<'_, Path>,
     ) -> Result<impl Reader + 'a, AssetReaderError> {
         let full_path = self.root_path.join(&path);
         match File::open(&full_path) {
@@ -119,7 +119,7 @@ impl AssetReader for FileAssetReader {
 
     async fn read_meta<'a>(
         &'a self,
-        path: CowArc<'a, Path>,
+        path: CowArc<'_, Path>,
     ) -> Result<impl Reader + 'a, AssetReaderError> {
         let meta_path = get_meta_path(&path);
         let full_path = self.root_path.join(meta_path);
@@ -137,7 +137,7 @@ impl AssetReader for FileAssetReader {
 
     async fn read_directory<'a>(
         &'a self,
-        path: &'a Path,
+        path: &Path,
     ) -> Result<Box<PathStream>, AssetReaderError> {
         let full_path = self.root_path.join(path);
         match read_dir(&full_path) {
@@ -179,7 +179,7 @@ impl AssetReader for FileAssetReader {
         }
     }
 
-    async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
+    async fn is_directory<'a>(&'a self, path: &Path) -> Result<bool, AssetReaderError> {
         let full_path = self.root_path.join(path);
         let metadata = full_path
             .metadata()

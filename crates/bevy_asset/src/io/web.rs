@@ -199,26 +199,26 @@ async fn get(path: PathBuf) -> Result<Box<dyn Reader>, AssetReaderError> {
 impl AssetReader for WebAssetReader {
     fn read<'a>(
         &'a self,
-        path: CowArc<'a, Path>,
+        path: CowArc<'_, Path>,
     ) -> impl ConditionalSendFuture<Output = Result<Box<dyn Reader>, AssetReaderError>> {
         get(self.make_uri(&path))
     }
 
     async fn read_meta<'a>(
         &'a self,
-        path: CowArc<'a, Path>,
+        path: CowArc<'_, Path>,
     ) -> Result<Box<dyn Reader>, AssetReaderError> {
         let uri = self.make_meta_uri(&path);
         get(uri).await
     }
 
-    async fn is_directory<'a>(&'a self, _path: &'a Path) -> Result<bool, AssetReaderError> {
+    async fn is_directory<'a>(&'a self, _path: &Path) -> Result<bool, AssetReaderError> {
         Ok(false)
     }
 
     async fn read_directory<'a>(
         &'a self,
-        path: &'a Path,
+        path: &Path,
     ) -> Result<Box<PathStream>, AssetReaderError> {
         Err(AssetReaderError::NotFound(self.make_uri(path)))
     }

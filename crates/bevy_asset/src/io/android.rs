@@ -22,7 +22,7 @@ pub struct AndroidAssetReader;
 impl AssetReader for AndroidAssetReader {
     async fn read<'a>(
         &'a self,
-        path: CowArc<'a, Path>,
+        path: CowArc<'_, Path>,
     ) -> Result<impl Reader + 'a, AssetReaderError> {
         let asset_manager = bevy_android::ANDROID_APP
             .get()
@@ -38,7 +38,7 @@ impl AssetReader for AndroidAssetReader {
 
     async fn read_meta<'a>(
         &'a self,
-        path: CowArc<'a, Path>,
+        path: CowArc<'_, Path>,
     ) -> Result<impl Reader + 'a, AssetReaderError> {
         let meta_path = get_meta_path(&path);
         let asset_manager = bevy_android::ANDROID_APP
@@ -55,7 +55,7 @@ impl AssetReader for AndroidAssetReader {
 
     async fn read_directory<'a>(
         &'a self,
-        path: &'a Path,
+        path: &Path,
     ) -> Result<Box<PathStream>, AssetReaderError> {
         let asset_manager = bevy_android::ANDROID_APP
             .get()
@@ -82,7 +82,7 @@ impl AssetReader for AndroidAssetReader {
         Ok(read_dir)
     }
 
-    async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
+    async fn is_directory<'a>(&'a self, path: &Path) -> Result<bool, AssetReaderError> {
         let asset_manager = bevy_android::ANDROID_APP
             .get()
             .expect("Bevy must be setup with the #[bevy_main] macro on Android")
