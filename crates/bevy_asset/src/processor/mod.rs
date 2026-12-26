@@ -285,10 +285,14 @@ impl AssetProcessor {
         &self,
         sender: &async_channel::Sender<(AssetSourceId<'static>, PathBuf)>,
     ) {
+        let mut all_files = vec![];
         for source in self.sources().iter_processed() {
-            self.queue_processing_tasks_for_folder(source, PathBuf::from(""), sender)
-                .await
-                .unwrap();
+            find_all_files_in_folder(source.reader(), PathBuf::from(""), &mut |path| {
+                all_files.push((source.id(), path));
+                async {}
+            })
+            .await
+            .unwrap();
         }
     }
 
@@ -721,16 +725,10 @@ impl AssetProcessor {
         path: PathBuf,
         new_task_sender: &async_channel::Sender<(AssetSourceId<'static>, PathBuf)>,
     ) -> Result<(), AssetReaderError> {
-        if source.reader().is_directory(&path).await? {
-            let mut path_stream = source.reader().read_directory(&path).await?;
-            while let Some(path) = path_stream.next().await {
-                Box::pin(self.queue_processing_tasks_for_folder(source, path, new_task_sender))
-                    .await?;
-            }
-        } else {
+        find_all_files_in_folder(source.reader(), path, &mut |path| async {
             let _ = new_task_sender.send((source.id(), path)).await;
-        }
-        Ok(())
+        })
+        .await
     }
 
     /// Register a new asset processor.
@@ -1871,6 +1869,22 @@ impl From<GetProcessorError> for ProcessError {
             },
         }
     }
+}
+
+async fn find_all_files_in_folder<F: Future>(
+    reader: &dyn ErasedAssetReader,
+    path: PathBuf,
+    callback: &mut impl FnMut(PathBuf) -> F,
+) -> Result<(), AssetReaderError> {
+    if reader.is_directory(&path).await? {
+        let mut path_stream = reader.read_directory(&path).await?;
+        while let Some(path) = path_stream.next().await {
+            Box::pin(find_all_files_in_folder(reader, path, callback)).await?;
+        }
+    } else {
+        callback(path).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
