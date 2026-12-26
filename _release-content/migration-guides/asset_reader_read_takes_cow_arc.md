@@ -39,18 +39,19 @@ use bevy::asset::CowArc;
 impl AssetReader for MyReader {
     async fn read<'a>(
         &'a self,
-        path: CowArc<'a, Path>,
+        // The lifetime of `path` has changed! Your Reader can no longer borrow from it.
+        path: CowArc<'_, Path>,
     ) -> Result<impl Reader + 'a, AssetReaderError> {
         unimplemented!()
     }
 
     async fn read_meta<'a>(
       &'a self,
-      path: CowArc<'a, Path>,
+      path: CowArc<'_, Path>,
     ) -> Result<impl Reader + 'a, AssetReaderError> {
         unimplemented!()
     }
 
-    // Everything else is the same...
+    // Everything else is the same (besides the `path` lifetime).
 }
 ```
